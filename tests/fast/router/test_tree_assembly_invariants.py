@@ -39,6 +39,7 @@ _ARGS = SimpleNamespace(
     lora_train_only=False,
     session_server_auth=False,
     session_server_auth_token_file=None,
+    lora_merge_for_rollout=False,
     session_server_instance_id=uuid.uuid4().hex,
     save_debug_trajectory_data=None,
     session_sample_picker_path="miles.rollout.session.v2.picker_hub.drop_rolled_back_leaves",
