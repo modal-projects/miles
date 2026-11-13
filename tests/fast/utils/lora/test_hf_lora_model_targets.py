@@ -126,6 +126,7 @@ def test_native_model_coverage():
         "kimi_k25",
         "kimi_k3",
         "kimi_k31",
+        "muse_spark",
         "mimo",
         "mimo_v2",
         "joyai_llm_flash",
