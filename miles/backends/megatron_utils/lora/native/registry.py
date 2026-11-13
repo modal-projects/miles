@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.attention import (
     InklingAttentionSpec,
     KimiK3AttentionSpec,
     MLAAttentionSpec,
+    MuseSparkAttentionSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import FixedTargets, LoRAArchSpec
 from miles.backends.megatron_utils.lora.native.spec.gdn import Qwen35GDNSpec, ReplicatedGDNSpec
@@ -34,6 +35,7 @@ from miles.backends.megatron_utils.lora.native.spec.moe import (
     DeepSeekV4GroupedExpertsSpec,
     ErgoExpertsSpec,
     GroupedExpertsSpec,
+    MuseSparkGroupedExpertsSpec,
     PackedGroupedExpertsSpec,
 )
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
@@ -166,6 +168,21 @@ def _glm5_next_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _muse_spark_arch_spec() -> LoRAArchSpec:
+    attention = MuseSparkAttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=SplitGateUpMLPSpec(),
+        experts=MuseSparkGroupedExpertsSpec(),
+        # the converter names experts one at a time, which the checkpoint stacks, so they are outside its namespace
+        declared_naming=DeclaredNaming(
+            "model.language_model.layers.",
+            {"self_attention.": "self_attn.", "mlp.experts.": "mlp.experts.", "mlp.": "mlp."},
+        ),
+    )
+
+
 def _shared_outer_serving_targets(targets: list[str]) -> list[str]:
     """Shared-outer export stores the expert dimension in each tensor, not in its name."""
     return [target.replace(".experts.*.", ".experts.") for target in targets]
@@ -228,6 +245,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         # K3.1 adds a frozen DSA indexer; the adapted projections are K3's
         "kimi_k31": _kimi_k3_arch_spec(),
         "ergo": _ergo_arch_spec(),
+        "muse_spark": _muse_spark_arch_spec(),
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,
