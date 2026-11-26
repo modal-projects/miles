@@ -28,6 +28,7 @@ def _args(**overrides) -> Namespace:
             "use_dynamic_global_batch_size": False,
             "use_rollout_routing_replay": False,
             "use_rollout_indexer_replay": False,
+            "loss_type": "policy_loss",
             **overrides,
         }
     )

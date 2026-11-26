@@ -116,6 +116,37 @@ class AlgoConfig(BaseConfig):
     score_centering_tis_clip: A[float, Arg()] = 2.0
     score_centering_mis_low: A[float, Arg()] = 0.5
     score_centering_mis_high: A[float, Arg()] = 5.0
+    score_centering_kl_coef: A[
+        float,
+        Arg(
+            help=(
+                "Coefficient of the KL between the sampler and the trainer over the replayed sampling support, "
+                "added to the score-centering loss of every response token. Requires sampling-support replay."
+            )
+        ),
+    ] = 0.0
+    score_centering_kl_direction: A[
+        str,
+        Arg(
+            choices=["forward", "reverse"],
+            help=(
+                "Direction of the score-centering KL: forward is KL(sampler || trainer), the divergence the stale "
+                "sampler's policy gradient drifts along; reverse is KL(trainer || sampler), the one score centering "
+                "used before this choice existed."
+            ),
+        ),
+    ] = "reverse"
+    score_centering_kl_age_decay: A[
+        str,
+        Arg(
+            choices=["none", "sqrt"],
+            help=(
+                "Scale the score-centering KL coefficient by each response token's age, the trainer's weight version "
+                "minus the version that generated the token: sqrt gives coef / sqrt(max(age, 1)), so a token from an "
+                "older sampler pulls no harder than a recent one; none keeps coef for every token."
+            ),
+        ),
+    ] = "none"
     custom_loss_function_path: A[
         CustomFunctionConfig | None,
         Arg(
