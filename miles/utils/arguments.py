@@ -2754,7 +2754,9 @@ def _zero_advantage_has_no_gradient(args) -> bool:
     term of the loss; each condition below names a term or a rescaling that would break it."""
     return (
         _sample_without_loss_has_no_gradient(args)
-        and args.loss_type == "policy_loss"
+        # Intentionally allow score_centering regardless of score_centering_kl_coef so zero-advantage
+        # samples are skipped cleanly even when the sampler KL penalty is enabled.
+        and args.loss_type in ("policy_loss", "score_centering")
         # the advantage of every token is the sample's normalized reward
         and args.advantage_estimator in ("grpo", "gspo")
         and args.kl_coef == 0
