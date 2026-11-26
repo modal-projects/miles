@@ -82,8 +82,16 @@ class TestSampleWithoutLossHasNoGradient:
 
 
 class TestZeroAdvantageHasNoGradient:
-    def test_a_pure_policy_gradient_loss_ignores_a_zero_advantage_sample(self) -> None:
-        assert _zero_advantage_has_no_gradient(_policy_gradient_args())
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {},
+            {"loss_type": "score_centering"},
+            {"loss_type": "score_centering", "score_centering_kl_coef": 0.1},
+        ],
+    )
+    def test_a_pure_policy_gradient_loss_ignores_a_zero_advantage_sample(self, override: dict) -> None:
+        assert _zero_advantage_has_no_gradient(_policy_gradient_args(**override))
 
     @pytest.mark.parametrize(
         "override",
