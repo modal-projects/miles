@@ -2,6 +2,7 @@
 
 import json
 import logging
+import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -19,18 +20,24 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_exports import (
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     AdapterState,
     LocalShardSpec,
+    _prepare_save_state_dict,
     _save_adapter_state,
+    _state_dict_nbytes,
+    _write_prepared_state_dict,
     agree_on_failure_context,
+    agree_on_snapshot_id,
     assert_adapter_state_keys,
     broadcast_from_rank0,
     gloo_group,
     is_rank0,
     is_vocab_padding,
+    raise_if_any_rank_failed,
     read_adapter_state_shapes,
 )
 from miles.backends.training_utils.checkpoint.adapter.commit import (
     CommittedAdapterDir,
     UncommittedAdapterDir,
+    _fsync,
     commit_adapter_dir,
     delete_retired_adapter_dirs,
     write_adapter_dir,
@@ -112,13 +119,106 @@ class AdapterCheckpointMembers(Protocol):
 
     def get_local_shard_specs(self, slot: int) -> list[LocalShardSpec]: ...
 
-    def export_adapter_state(self, slot: int) -> AdapterState: ...
+    def export_adapter_state(self, slot: int, *, include_optimizer: bool = True) -> AdapterState: ...
 
     # rank-local, no collectives: the library agrees across ranks after it, before finish_import_adapter_state
     def import_adapter_state(self, slot: int, state: AdapterState) -> None: ...
 
     # the collectives that complete an import (e.g. syncing params from the written masters); every rank calls it
     def finish_import_adapter_state(self, slot: int) -> None: ...
+
+
+@dataclass
+class CapturedAdapterDir:
+    """Detached host-resident adapter checkpoint ready for background persistence."""
+
+    state_dict: dict[str, Any]
+    step: int
+    parametrization: AdapterParametrization
+    total_bytes: int = 0
+
+
+def _export_validated_adapter_state(
+    members: AdapterCheckpointMembers,
+    slot: int,
+    parametrization: AdapterParametrization,
+    *,
+    include_optimizer: bool = True,
+) -> AdapterState:
+    with agree_on_failure_context():
+        state = (
+            members.export_adapter_state(slot)
+            if include_optimizer
+            else members.export_adapter_state(slot, include_optimizer=False)
+        )
+    # DCP writes primary pieces only; replicas cannot stand in for a missing primary
+    keys = _all_ranks_keys([s for s in state.shard_specs if s.is_primary and not is_vocab_padding(s.key)])
+    with agree_on_failure_context():
+        _assert_real_rank(state.shard_specs, parametrization.lora_rank)
+        expected = parametrization.adapter_state_keys()
+        assert keys == expected, (
+            f"the backend's adapter state does not match the parametrization: "
+            f"missing {sorted(expected - keys)[:8]}, unexpected {sorted(keys - expected)[:8]}"
+        )
+    return state
+
+
+def capture_adapter_dir(
+    members: AdapterCheckpointMembers,
+    slot: int,
+    parametrization: AdapterParametrization,
+    *,
+    include_optimizer: bool = True,
+) -> CapturedAdapterDir:
+    """Capture ``slot`` into detached contiguous CPU tensors on all ranks."""
+    assert parametrization.lora_alpha is not None, "lora_alpha must be resolved before an adapter dir is captured"
+    state = _export_validated_adapter_state(members, slot, parametrization, include_optimizer=include_optimizer)
+    state_dict, step = _prepare_save_state_dict(state)
+    return CapturedAdapterDir(
+        state_dict=state_dict,
+        step=step,
+        parametrization=parametrization,
+        total_bytes=_state_dict_nbytes(state_dict),
+    )
+
+
+def persist_adapter_dir(
+    captured: CapturedAdapterDir,
+    directory: Path,
+    *,
+    group=None,
+    snapshot_id: str | None = None,
+) -> Path:
+    """Persist a captured host snapshot into a fresh ``directory`` on all ranks using ``group``."""
+    directory = Path(directory)
+    if snapshot_id is not None:
+        agree_on_snapshot_id(snapshot_id, group=group)
+    owned = False
+    error: BaseException | None = None
+    try:
+        with agree_on_failure_context(group=group):
+            assert captured.parametrization.lora_alpha is not None, (
+                "lora_alpha must be resolved before an adapter dir is persisted"
+            )
+            if directory.exists():
+                raise FileExistsError(f"adapter target directory already exists: {directory}")
+        with agree_on_failure_context(group=group):
+            directory.mkdir(parents=True, exist_ok=True)
+            owned = True
+        _write_prepared_state_dict(directory, captured.state_dict, captured.step, group=group)
+        if is_rank0():
+            write_parametrization(directory, captured.parametrization)
+            for entry in (*directory.iterdir(), directory):
+                _fsync(entry)
+    except BaseException as exc:
+        error = exc
+    try:
+        raise_if_any_rank_failed(error, group=group)
+    except BaseException:
+        if owned:
+            shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return directory
 
 
 def save_adapter_dir(
@@ -134,18 +234,7 @@ def save_adapter_dir(
     """All ranks call; the caller's committer then runs ``commit_adapter_dir``."""
     assert parametrization.lora_alpha is not None, "lora_alpha must be resolved before an adapter dir is saved"
     with write_adapter_dir(root, name, tenant_digest=tenant_digest) as written:
-        # agree before any collective, so one rank's failure cannot leave the others waiting in it
-        with agree_on_failure_context():
-            state = members.export_adapter_state(slot)
-        # DCP writes primary pieces only; replicas cannot stand in for a missing primary
-        keys = _all_ranks_keys([s for s in state.shard_specs if s.is_primary and not is_vocab_padding(s.key)])
-        with agree_on_failure_context():
-            _assert_real_rank(state.shard_specs, parametrization.lora_rank)
-            expected = parametrization.adapter_state_keys()
-            assert keys == expected, (
-                f"the backend's adapter state does not match the parametrization: "
-                f"missing {sorted(expected - keys)[:8]}, unexpected {sorted(keys - expected)[:8]}"
-            )
+        state = _export_validated_adapter_state(members, slot, parametrization)
         _save_adapter_state(written.path, state)
         if not is_rank0():
             return written
