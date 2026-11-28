@@ -717,9 +717,10 @@ def _matrix_loader_reference(values, layout, hidden, intermediate):
     def bind(name, value):
         setattr(layer, name, torch.nn.Parameter(value, requires_grad=False))
 
+    order = ("up", "gate") if layout.up_first else ("gate", "up")
     for suffix in ("weight",) if layout.format == "bf16" else ("weight", "scale"):
         name = "weight" if suffix == "weight" else scale_name
-        bind("w13_" + name, torch.cat([values["gate", suffix], values["up", suffix]], 1))
+        bind("w13_" + name, torch.cat([values[order[0], suffix], values[order[1], suffix]], 1))
         bind("w2_" + name, values["down", suffix].clone())
     if layout.backend == "megamoe":
         from flashinfer.moe_ep import (
@@ -823,7 +824,7 @@ def test_flashinfer_matrix_matches_native_preprocessing(format, backend, interme
         backend,
         True,
         quant_mode,
-        up_first=format == "nvfp4" and backend == "trtllm",
+        up_first=backend == "trtllm",
     )
     old, new = (_matrix_canonical(format, seed, hidden, intermediate * tp_size) for seed in (17, 43))
     local_values = []
