@@ -4384,6 +4384,7 @@ class TestMilesValidateArgsExternalRollout:
         [
             (_EXTERNAL_ROLLOUT_ARGS, "--update-weight-transfer-mode disk-delta"),
             ([*_EXTERNAL_ROLLOUT_ARGS, "--update-weight-transfer-mode", "disk-delta"], "fully async runs only"),
+            ([*_EXTERNAL_ROLLOUT_ARGS, "--update-weight-transfer-mode", "gpu-delta"], "fully async runs only"),
             ([*_EXTERNAL_DISK_DELTA_ARGS, "--rollout-external-engine-addrs", "host:1"], "runs its own engines"),
             (
                 [
@@ -4412,6 +4413,7 @@ class TestMilesValidateArgsExternalRollout:
         ids=[
             "not_a_delta_mode",
             "not_fully_async",
+            "gpu_delta_not_fully_async",
             "external_engines",
             "eval",
             "opd_student_scores",
