@@ -310,3 +310,39 @@ async def test_receiver_controls_use_the_engine_client(monkeypatch):
         (f"{server_url}/get_gpu_delta_info", {"engine_id": "engine-1"}),
         (f"{server_url}/clear_gpu_delta_state", {}),
     ]
+
+
+def test_publication_chain_walks_streams_and_verifies_head(tmp_path):
+    import hashlib
+    import json
+
+    def write(stream, version, base_stream, base_version):
+        rel = f"{stream}/weight_v{version:06d}/manifest.json"
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "stream_id": stream,
+            "base_stream_id": base_stream,
+            "base_version": base_version,
+            "target_version": version,
+            "plan_digest": "plan",
+            "payload_checksum_format": "sha256",
+        }
+        raw = json.dumps(record).encode()
+        path.write_bytes(raw)
+        return record | {"manifest": rel, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
+
+    write("s0", 1, None, 0)
+    write("s0", 2, "s0", 1)
+    head = write("s1", 3, "s0", 2)
+
+    chain = session.publication_chain(tmp_path, head, (None, 0))
+    assert [(p["stream_id"], p["target_version"]) for p in chain] == [("s0", 1), ("s0", 2), ("s1", 3)]
+    assert session.publication_chain(tmp_path, head, ("s0", 2)) == chain[-1:]
+    assert session.publication_chain(tmp_path, head, ("s1", 3)) == []
+
+    with pytest.raises(RuntimeError, match="not on the publications"):
+        session.publication_chain(tmp_path, head, ("s0", 9))
+
+    with pytest.raises(RuntimeError, match="not the announced publication"):
+        session.publication_chain(tmp_path, head | {"manifest_sha256": "0" * 64}, (None, 0))

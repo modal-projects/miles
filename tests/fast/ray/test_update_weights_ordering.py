@@ -224,7 +224,8 @@ async def test_an_external_rollout_serves_each_version_before_update_weights_ret
     order: list[str] = []
     inference_controller = _OrderRecordingInferenceController(order)
     inference_controller.update_external_rollout = AsyncMock(
-        side_effect=lambda version: order.append("update_external_rollout") or {"perf/update_weights_external_s": 2.0}
+        side_effect=lambda version, publication: order.append("update_external_rollout")
+        or {"perf/update_weights_external_s": 2.0}
     )
     executor = MagicMock(set_weight_version=AsyncMock(side_effect=lambda *a, **k: order.append("set_weight_version")))
 
@@ -238,7 +239,7 @@ async def test_an_external_rollout_serves_each_version_before_update_weights_ret
         )
 
     assert order[2:] == ["end_update_weights", "set_weight_version", "update_external_rollout"]
-    inference_controller.update_external_rollout.assert_awaited_once_with(11)
+    inference_controller.update_external_rollout.assert_awaited_once_with(11, None)
     tracking.log.assert_called_once_with(
         ANY, {"perf/update_weights_external_s": 2.0, "rollout/step": 3}, step_key="rollout/step"
     )
@@ -253,7 +254,7 @@ async def test_a_background_serve_returns_once_the_trainer_has_published():
     inference_controller = _OrderRecordingInferenceController(order)
     applied = asyncio.Event()
 
-    async def _serve(version: int) -> dict[str, float]:
+    async def _serve(version: int, publication: dict | None = None) -> dict[str, float]:
         await applied.wait()
         order.append("update_external_rollout")
         return {"perf/update_weights_external_s": 2.0}

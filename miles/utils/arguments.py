@@ -1656,9 +1656,9 @@ def miles_validate_args(args):
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.rollout_external_url is not None:
-        assert args.update_weight_transfer_mode == "disk-delta", (
+        assert args.update_weight_transfer_mode in ("disk-delta", "gpu-delta"), (
             "An external rollout service loads each version from --update-weight-disk-dir: it needs "
-            "--update-weight-transfer-mode disk-delta."
+            "--update-weight-transfer-mode disk-delta or gpu-delta."
         )
         assert args.fully_async, (
             "An external rollout service serves fully async runs only: the other rollout loops abort every "

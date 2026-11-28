@@ -455,7 +455,9 @@ async def update_weights(
     await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
     if args.rollout_external_url is None:
         return None
-    serving = _serve_external_rollout(args, inference_controller, output.weight_version, rollout_id=rollout_id)
+    serving = _serve_external_rollout(
+        args, inference_controller, output.weight_version, output.publication, rollout_id=rollout_id
+    )
     if serve_in_background:
         return await eager_create_task(serving)
     await serving
@@ -463,9 +465,14 @@ async def update_weights(
 
 
 async def _serve_external_rollout(
-    args, inference_controller: BaseWorkerHandle, weight_version: int, *, rollout_id: int | None
+    args,
+    inference_controller: BaseWorkerHandle,
+    weight_version: int,
+    publication: dict | None,
+    *,
+    rollout_id: int | None,
 ) -> None:
-    metrics = await inference_controller.update_external_rollout(weight_version)
+    metrics = await inference_controller.update_external_rollout(weight_version, publication)
     if rollout_id is not None:
         metrics["rollout/step"] = compute_rollout_step(args, rollout_id)
         tracking.log(args, metrics, step_key="rollout/step")

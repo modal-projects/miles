@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 import traceback
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -15,6 +18,15 @@ from miles.backends.training_utils.weight_update.protocols.gpu_delta.client impo
 
 # Every descriptor carries its writer's launch-validated payload-hash policy.
 _VALIDATE_PAYLOAD_HASH = {"sha256": True, "none": False}
+# Fields of a publication carried in an external announcement and walked from its manifests.
+ANNOUNCEMENT_FIELDS = (
+    "stream_id",
+    "base_stream_id",
+    "base_version",
+    "target_version",
+    "plan_digest",
+    "payload_checksum_format",
+)
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,40 @@ def committed_endpoint(description, participants, plan_digest):
     if len(endpoints) != 1:
         raise RuntimeError("GPU-delta receiver ranks disagree about committed weights")
     return endpoints.pop()
+
+
+def publication_chain(
+    publication_root: Path | str,
+    announcement: dict,
+    committed: tuple[str | None, int],
+) -> list[dict]:
+    """Walk manifests from an engine's committed (stream, version) to an announced head, oldest first."""
+    root = Path(publication_root)
+    chain, manifest = [], announcement["manifest"]
+    point = (announcement["stream_id"], announcement["target_version"])
+    while point != committed:
+        if point == (None, 0):
+            raise RuntimeError(
+                f"weights at {committed} are not on the publications to {announcement['stream_id']}:"
+                f"{announcement['target_version']}"
+            )
+        manifest_file = root / manifest
+        data = manifest_file.read_bytes()
+        record = json.loads(data)
+        digest = hashlib.sha256(data).hexdigest()
+        if not chain and digest != announcement["manifest_sha256"]:
+            raise RuntimeError(f"{manifest} is not the announced publication")
+        chain.append(
+            {
+                "manifest": manifest,
+                "manifest_path": str(manifest_file),
+                "manifest_sha256": digest,
+                **{key: record[key] for key in ANNOUNCEMENT_FIELDS},
+            }
+        )
+        point = (record["base_stream_id"], record["base_version"])
+        manifest = f"{point[0]}/weight_v{point[1]:06d}/manifest.json"
+    return chain[::-1]
 
 
 async def activate_engine(
