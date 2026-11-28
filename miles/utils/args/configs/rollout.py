@@ -285,7 +285,16 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "gpu-delta"],
+            choices=[
+                "broadcast",
+                "broadcast_packed",
+                "p2p",
+                "disk-delta",
+                "ici",
+                "http-lora",
+                "gpu-delta",
+                "disk-lora",
+            ],
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
@@ -298,10 +307,21 @@ class RolloutRelatedConfig(BaseConfig):
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host. "
                 "'gpu-delta' publishes canonical GPU-encoded frames using the publication-selected codec "
-                "for streaming SGLang GPU apply."
+                "for streaming SGLang GPU apply. "
+                "'disk-lora' is single-LoRA: trainer ranks write each adapter version as a PEFT directory "
+                "under --update-weight-disk-dir and engines switch to it while serving via /update_lora_adapter."
             ),
         ),
     ] = "broadcast"
+    disk_lora_keep_versions: A[
+        int,
+        Arg(
+            help=(
+                "How many adapter version directories of the current run --update-weight-transfer-mode=disk-lora "
+                "keeps under --update-weight-disk-dir before pruning older ones."
+            )
+        ),
+    ] = 3
     http_lora_ship: A[
         str,
         Arg(
@@ -326,8 +346,9 @@ class RolloutRelatedConfig(BaseConfig):
             help=(
                 "Filesystem directory disk-delta weight sync publishes to: one delta directory "
                 "(changed tensors only) per sync, written by the trainer and read by every "
-                "rollout host. Also stores immutable framed publications for gpu-delta and serves as "
-                "the adapter staging directory of --http-lora-ship path. Required for disk-delta and gpu-delta."
+                "rollout host. Also stores immutable framed publications for gpu-delta, the adapter "
+                "versions of disk-lora, and serves as the adapter staging directory of --http-lora-ship path. "
+                "Required for disk-delta, gpu-delta and disk-lora."
             )
         ),
     ] = None

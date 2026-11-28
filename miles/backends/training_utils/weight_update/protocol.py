@@ -85,7 +85,7 @@ class WeightTransferProtocol(ABC):
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "gpu-delta"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "gpu-delta", "disk-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
@@ -122,4 +122,8 @@ def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
         if args.http_lora_ship == "tensors":
             return UpdateWeightHttpLoraTensors(args)
         return UpdateWeightHttpLoraPath(args)
+    if mode == "disk-lora":
+        from miles.backends.training_utils.weight_update.protocols.disk_lora import UpdateWeightFromDiskLora
+
+        return UpdateWeightFromDiskLora(args)
     raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")

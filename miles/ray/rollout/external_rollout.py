@@ -65,8 +65,23 @@ class ExternalRollout:
         )
         self._served = version
         stats = [engine["stats"] or {} for engine in reply["engines"].values()]
+        scalar_keys = sorted(
+            {
+                key
+                for s in stats
+                for key, val in s.items()
+                if key.endswith("_s") and isinstance(val, (int, float)) and not isinstance(val, bool)
+            }
+        )
+        scalar_metrics = {
+            f"perf/update_weights_external_{key}": max(
+                s[key] for s in stats if isinstance(s.get(key), (int, float)) and not isinstance(s.get(key), bool)
+            )
+            for key in scalar_keys
+        }
         metrics = {
             "perf/update_weights_external_s": reply["seconds"],
+            **scalar_metrics,
             **_engine_stat_metrics(stats, "prepare"),
             **_engine_stat_metrics(stats, "apply"),
         }
