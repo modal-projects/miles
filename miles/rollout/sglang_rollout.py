@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
-import pybase64
 from tqdm import tqdm
 
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
@@ -45,6 +44,7 @@ from .generate_utils.generate_endpoint_utils import (
     apply_sample_max_response_len,
     compute_routing_headers,
     get_indexer_topk_from_response,
+    get_routed_experts_from_response,
     router_routes_by_key,
     token_space_request_fields,
     truncate_to_max_seq_len,
@@ -302,34 +302,8 @@ async def generate(
     sample.rollout_log_probs += new_response_log_probs
 
     if "routed_experts" in output["meta_info"]:
-        from miles.rollout.generate_utils.generate_endpoint_utils import (
-            ROUTED_EXPERTS_WIRE_DTYPES,
-            narrow_routed_experts_dtype,
-        )
-
-        _dtype_name = output["meta_info"].get("routed_experts_dtype", "int32")
-        if _dtype_name not in ROUTED_EXPERTS_WIRE_DTYPES:
-            raise ValueError(f"unsupported routed_experts_dtype: {_dtype_name!r}")
-        _re = np.frombuffer(
-            pybase64.b64decode(output["meta_info"]["routed_experts"].encode("ascii")),
-            dtype=ROUTED_EXPERTS_WIRE_DTYPES[_dtype_name],
-        )
         _ntok = int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1
-        _topk = _re.size // max(1, _ntok * args.num_layers)
-        if _re.size == (_ntok + 1) * args.num_layers * max(1, _topk):
-            # stop-edge: sglang also forwarded the final token; its routing rows
-            # feed no training position - drop the tail position.
-            _re = _re[: _ntok * args.num_layers * _topk]
-        assert _re.size == _ntok * args.num_layers * _topk, (
-            f"routed_experts buffer {_re.size} != ntok({_ntok}) x layers({args.num_layers}) x topk({_topk}); "
-            f"prompt_tokens={output['meta_info'].get('prompt_tokens')} response={len(new_response_tokens)} "
-            f"unexpanded_tokens={len(sample.tokens)}"
-        )
-        assert _re.size == 0 or _re.any(), (
-            "routed_experts payload is all zeros: the sglang engine did not capture routed experts "
-            "(topk-bypassing --moe-runner-backend such as flashinfer_trtllm?)."
-        )
-        sample.rollout_routed_experts = narrow_routed_experts_dtype(_re.reshape(_ntok, args.num_layers, _topk))
+        sample.rollout_routed_experts = get_routed_experts_from_response(args, output, _ntok)
     if "indexer_topk" in output["meta_info"]:
         sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
 

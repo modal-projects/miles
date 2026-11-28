@@ -329,8 +329,11 @@ def _decode_topk_buffer(
     x = np.frombuffer(pybase64.b64decode(info, validate=True), dtype=dtype)
     if num_tokens <= 0:
         return np.empty((0, num_layers, max(0, topk)), dtype=dtype)
-    if topk == -1:  # indexer: topk dim recovered from buffer length
+    if topk == -1:  # indexer / routed_experts: topk dim recovered from buffer length
         topk = len(x) // (num_tokens * num_layers)
+    if topk > 0 and len(x) == (num_tokens + 1) * num_layers * topk:
+        # stop-edge: SGLang also forwarded the final token; drop the trailing row.
+        x = x[: num_tokens * num_layers * topk]
     return x.reshape(num_tokens, num_layers, topk)
 
 
@@ -341,11 +344,12 @@ def get_routed_experts_from_response(args, output, num_tokens: int):
     dtype_name = output["meta_info"].get("routed_experts_dtype", "int32")
     if dtype_name not in ROUTED_EXPERTS_WIRE_DTYPES:
         raise ValueError(f"unsupported routed_experts_dtype: {dtype_name!r}")
+    topk = getattr(args, "moe_router_topk", None) or -1
     routed_experts = _decode_topk_buffer(
         info,
         num_tokens,
         args.num_layers,
-        -1,
+        topk,
         wire_dtype=ROUTED_EXPERTS_WIRE_DTYPES[dtype_name],
     )
     assert routed_experts.size == 0 or routed_experts.any(), (
