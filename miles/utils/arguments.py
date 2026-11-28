@@ -51,7 +51,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
@@ -1225,7 +1225,16 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "gpu-delta"):
+    if mode not in (
+        "broadcast",
+        "broadcast_packed",
+        "p2p",
+        "disk-delta",
+        "ici",
+        "http-lora",
+        "gpu-delta",
+        "disk-lora",
+    ):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
@@ -1529,6 +1538,10 @@ def miles_validate_args(args):
     if args.custom_megatron_post_save_hook_path is not None:
         assert args.save is not None, "'--save' is required when custom_megatron_post_save_hook_path is set."
 
+    if args.update_weight_transfer_mode == "disk-lora":
+        assert args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge", (
+            "disk-lora exports PP-local adapter tensors and does not support --megatron-to-hf-mode bridge."
+        )
     validate_lora_args(args)
     _validate_fused_lm_head_lora_targets(args)
     _resolve_data_source_path(args)
@@ -1689,9 +1702,9 @@ def miles_validate_args(args):
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.rollout_external_url is not None:
-        assert args.update_weight_transfer_mode in ("disk-delta", "gpu-delta"), (
+        assert args.update_weight_transfer_mode in ("disk-delta", "gpu-delta", "disk-lora"), (
             "An external rollout service loads each version from --update-weight-disk-dir: it needs "
-            "--update-weight-transfer-mode disk-delta or gpu-delta."
+            "--update-weight-transfer-mode disk-delta, gpu-delta or disk-lora."
         )
         assert args.fully_async, (
             "An external rollout service serves fully async runs only: the other rollout loops abort every "
@@ -1770,6 +1783,29 @@ def miles_validate_args(args):
             f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
             f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
             f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
+        )
+
+    if args.update_weight_transfer_mode == "disk-lora":
+        assert lora_rollout_enabled(args) and not args.multi_lora, (
+            "--update-weight-transfer-mode=disk-lora publishes the single LoRA adapter the rollout serves: it "
+            "needs --lora-rank > 0, without --lora-train-only, --lora-merge-for-rollout or multi-LoRA."
+        )
+        assert not args.colocate, "--update-weight-transfer-mode=disk-lora is for non-colocated engines"
+        assert args.update_weight_disk_dir, (
+            "--update-weight-transfer-mode=disk-lora writes each adapter version under --update-weight-disk-dir, "
+            "which the engines read (or --custom-update-weight-post-write-path copies there)."
+        )
+        assert args.pause_generation_mode in (
+            "in_place",
+            "retract",
+        ), "disk-lora switches the adapter through /update_lora_adapter, which pauses in_place or retract."
+        assert args.prefill_num_servers is None, "disk-lora has not been tested when PD is enabled."
+        assert not args.indep_dp, "disk-lora writes one directory per version from a single trainer group."
+        assert args.disk_lora_keep_versions >= 1, "--disk-lora-keep-versions keeps at least the newest version"
+        assert (
+            getattr(args, "sglang_pp_size", None) or 1
+        ) == 1, (  # config-access-exempt: sglang_pp_size is registered dynamically from SGLang ServerArgs
+            "disk-lora switches adapters through /update_lora_adapter, which does not support engine PP > 1."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
