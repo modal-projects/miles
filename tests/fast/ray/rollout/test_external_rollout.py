@@ -147,6 +147,48 @@ def test_a_reply_slower_than_its_endpoint_allows_is_followed_through_its_redirec
     assert [(method, path) for method, path, _, _ in requests][2:] == [("POST", "/versions"), ("GET", "/result")]
 
 
+def test_publish_adapter_sends_path_mode_withdrawn_and_start(service):
+    replies, requests = service
+    replies.update(
+        {
+            "/start": [(200, {"start_id": "s1"})],
+            "/status": [(200, {"serving": {"-1": 1}})],
+            "/adapters": [(200, {}), (200, {})],
+        }
+    )
+
+    async def run():
+        rollout = ExternalRollout("https://control")
+        await rollout.serve(-1, publication={"kind": "adapters", "mode": "in_place"})
+        await rollout.publish_adapter("/adapters/m1/sampler_weights/latest", mode="in_place", withdrawn=False)
+        await rollout.publish_adapter("/adapters/m1/sampler_weights/latest", mode="in_place", withdrawn=True)
+
+    asyncio.run(run())
+    assert requests[0][:3] == ("POST", "/start", {"version": -1, "publication": {"kind": "adapters", "mode": "in_place"}})
+    assert requests[2][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "path": "/adapters/m1/sampler_weights/latest",
+            "mode": "in_place",
+            "withdrawn": False,
+            "start": -1,
+            "start_id": "s1",
+        },
+    )
+    assert requests[3][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "path": "/adapters/m1/sampler_weights/latest",
+            "mode": "in_place",
+            "withdrawn": True,
+            "start": -1,
+            "start_id": "s1",
+        },
+    )
+
+
 def test_inference_url_discovers_via_info_and_falls_back_on_404_or_omission(service):
     replies, requests = service
     replies["/info"] = [

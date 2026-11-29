@@ -25,12 +25,13 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
     read_parametrization,
 )
+from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.types import OwnershipError, UserInputError
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME
 from miles.tinker.in_place_adapters import InPlaceAdapters
 from miles.utils import object_store
-from miles.utils.http_utils import post
+from miles.utils.http_utils import post, rollout_external_headers
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE, HfLoraTargets
 from miles.utils.lora.utils import matches_lora_target
 from tinker.types.topk_logprobs import MASK_LOGPROB
@@ -187,13 +188,17 @@ class MilesBackend:
         router_url: str,
         lora_layout: HfLoraTargets,
         dp_size: int = 1,
+        external_rollout: ExternalRollout | None = None,
         in_place: InPlaceAdapters | None = None,
+        sampler_mode: str = "snapshot",
     ) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+        self.external_rollout = external_rollout
         self.in_place = in_place
+        self.sampler_mode = sampler_mode
 
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)
@@ -306,13 +311,25 @@ class MilesBackend:
     # -------- sampling --------
 
     async def publish_sampler(self, path: str) -> dict | None:
+        await self.trainer.commit_export(path=path)
         if self.in_place is not None:
             return await self.in_place.update(path)
-        return None
+        return await self._publish(path, withdrawn=False)
 
     async def withdraw_sampler(self, path: str) -> dict | None:
         if self.in_place is not None:
             return await self.in_place.remove(path)
+        if self.external_rollout is not None:
+            await self.trainer.commit_export(path=path)
+        return await self._publish(path, withdrawn=True)
+
+    async def _publish(self, path: str, *, withdrawn: bool) -> dict | None:
+        if self.external_rollout is None:
+            return None
+        try:
+            await self.external_rollout.publish_adapter(path, mode=self.sampler_mode, withdrawn=withdrawn)
+        except httpx.HTTPError as error:
+            return {"error": f"the external rollout did not take {path}: {error}", "error_category": "server"}
         return None
 
     async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
@@ -350,7 +367,10 @@ class MilesBackend:
 
     def _sample_headers(self, lora_name: str | None) -> dict[str, str] | None:
         # Soft adapter affinity: keeps a tenant sticky to warm engines across updates and separates shared system prompts.
-        return {"X-SMG-Routing-Key": lora_name} if lora_name is not None else None
+        headers = rollout_external_headers()
+        if lora_name is not None:
+            headers["X-SMG-Routing-Key"] = lora_name
+        return headers or None
 
     def _generate_request(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
         # every SDK SamplingParams field, which core has already validated
