@@ -819,3 +819,28 @@ class TestDroppedGroupsHandOverTheirOutputStoreRefs:
 
         assert under_test.unused == ([(inline, UnusedReason.RESTORED)] if use_output_store else [])
         assert [entry.group for entry in under_test.buffer.state_dict()] == ([] if use_output_store else [inline])
+
+
+async def test_take_step_and_output_track_produced_and_waited() -> None:
+    under_test = _make_buffer(rollout_batch_size=1)
+    assert under_test.buffer.output() == {"produced": 0}
+    assert under_test.buffer.take_step() is None
+
+    async def put_delayed():
+        await asyncio.sleep(0.05)
+        g = _make_finished_group(1)
+        await under_test.buffer.put(DataBufferInput(prompt_group=g, group=g))
+
+    feeder = asyncio.create_task(put_delayed())
+    entries = await under_test.buffer.get(num_groups=1, current_version=0)
+    await feeder
+    assert len(entries) == 1
+    assert under_test.buffer.output() == {"produced": 1}
+
+    await asyncio.sleep(0.03)
+    step = under_test.buffer.take_step()
+    assert step is not None
+    assert step["consumed"] == 1
+    assert step["waited"] >= 0.04
+    assert step["seconds"] >= step["waited"] + 0.02
+    assert under_test.buffer.take_step() is None
