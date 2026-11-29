@@ -88,6 +88,10 @@ class ExternalRollout:
         logger.info(f"the external rollout serves version {version}: {metrics}")
         return metrics
 
+    async def publish_adapter(self, path: str, *, mode: str = "snapshot", withdrawn: bool = False) -> None:
+        """Returns once every serving engine applies the adapter change at `path` under `mode`."""
+        await self._call("/adapters", {"path": path, "mode": mode, "withdrawn": withdrawn, **self._start})
+
     async def _call(self, path: str, body: dict | None) -> dict:
         # A reply slower than its web endpoint allows may come back as a redirect to where it will appear.
         async with httpx.AsyncClient(

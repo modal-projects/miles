@@ -352,6 +352,27 @@ weight delta is applied and the next weights are prepared. This makes staged
 weight updates a natural fit for fully async training, because only activation
 requires a brief engine pause.
 
+### Multi-LoRA adapter publications (`POST /adapters`)
+
+When `serve_tinker.py` runs with `--rollout-external-url`,
+the gateway discovers the inference URL via `GET /info`, starts the external rollout
+service at base weights (`version: -1`, `publication: {"kind": "adapters", "mode": "<snapshot|in_place>"}`)
+and announces each sampler export or deletion on `POST /adapters`:
+
+```json
+{
+  "path": "/adapters/<model_id>/sampler_weights/latest",
+  "mode": "in_place",
+  "withdrawn": false,
+  "start": -1,
+  "start_id": "..."
+}
+```
+
+Miles owns `mode` (`--tinker-sampler-mode`); the external rollout service
+applies or withdraws the adapter at `path` across its serving engines before
+returning.
+
 ## Related guides
 
 - [Fully Async RL](/user-guide/fully-async)

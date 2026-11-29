@@ -329,3 +329,32 @@ async def test_sample_batches_unseeded_num_samples_and_sends_adapter_routing_key
     assert [c[1]["sampling_params"]["sampling_seed"] for c in calls] == [42, 43]
     assert all("n" not in c[1]["sampling_params"] for c in calls)
     assert len(res["sequences"]) == 2
+
+
+async def test_external_rollout_publish_and_withdraw_commit_export_and_declare_mode(monkeypatch):
+    events = []
+
+    class FakeTrainer:
+        async def commit_export(self, path):
+            events.append(("commit", path))
+
+    class FakeExternal:
+        async def publish_adapter(self, path, *, mode="snapshot", withdrawn=False):
+            events.append(("publish", path, mode, withdrawn))
+
+    backend = MilesBackend(
+        trainer=FakeTrainer(),
+        router_url="https://rollout",
+        lora_layout=None,
+        external_rollout=FakeExternal(),
+        sampler_mode="in_place",
+    )
+
+    assert await backend.publish_sampler("/adapters/m1/sampler_weights/latest") is None
+    assert await backend.withdraw_sampler("/adapters/m1/sampler_weights/latest") is None
+    assert events == [
+        ("commit", "/adapters/m1/sampler_weights/latest"),
+        ("publish", "/adapters/m1/sampler_weights/latest", "in_place", False),
+        ("commit", "/adapters/m1/sampler_weights/latest"),
+        ("publish", "/adapters/m1/sampler_weights/latest", "in_place", True),
+    ]
