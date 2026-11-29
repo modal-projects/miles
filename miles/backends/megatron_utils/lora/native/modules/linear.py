@@ -561,8 +561,8 @@ def build_adapter(
 class NativeMultiLoRAAdapter(nn.Module):
     """The multi-LoRA slots of one host: one adapter per slot, each running on its slot's token range.
 
-    Tokens arrive sorted by slot, identical across the TP group. A slot claimed below the max rank keeps A's
-    rows and B's columns past its rank at zero, and with them their gradients.
+    Tokens arrive sorted by slot, identical across the TP group; slots without tokens are skipped. A slot claimed
+    below the max rank keeps A's rows and B's columns past its rank at zero, and with them their gradients.
     """
 
     def __init__(self, adapters: Sequence[NativeLoRAAdapter], context: AttachContext):
@@ -589,43 +589,45 @@ class NativeMultiLoRAAdapter(nn.Module):
     def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
         """The unscaled delta, one row per token; ``add_delta`` applies each slot's scale."""
         rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
+        slots = self._routed_slots()
         down = torch.cat(
             [
-                adapter.project_down(slot_rows)
-                for adapter, slot_rows in zip(
-                    self.adapters, rows.split(self._local_token_counts(len(rows))), strict=True
-                )
+                self.adapters[slot].project_down(slot_rows)
+                for slot, slot_rows in zip(slots, rows.split(self._routed_counts(len(rows), slots)), strict=True)
             ]
         )
         down = self.adapters[0].reduce_down(down)
         return torch.cat(
             [
-                adapter.project_up(slot_down)
-                for adapter, slot_down in zip(
-                    self.adapters, down.split(self._local_token_counts(len(down))), strict=True
-                )
+                self.adapters[slot].project_up(slot_down)
+                for slot, slot_down in zip(slots, down.split(self._routed_counts(len(down), slots)), strict=True)
             ]
         )
 
     def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
         out_rows = _as_token_rows(out)
-        counts = self._local_token_counts(len(out_rows))
+        slots = self._routed_slots()
+        counts = self._routed_counts(len(out_rows), slots)
         summed = [
-            torch.add(slot_out, slot_delta, alpha=alpha / rank)
-            for slot_out, slot_delta, alpha, rank in zip(
-                out_rows.split(counts),
-                delta.split(counts),
-                self.lora_alphas_by_slot,
-                self.lora_ranks_by_slot,
-                strict=True,
-            )
+            torch.add(slot_out, slot_delta, alpha=self.lora_alphas_by_slot[slot] / self.lora_ranks_by_slot[slot])
+            for slot, slot_out, slot_delta in zip(slots, out_rows.split(counts), delta.split(counts), strict=True)
         ]
         return torch.cat(summed).view(out.shape)
+
+    def _routed_slots(self) -> list[int]:
+        """Slots with tokens, read from the global counts so every TP rank runs the same slots."""
+        # Slot 0 stands in when no slot has tokens, so an empty pass still returns an empty delta.
+        return [slot for slot, count in enumerate(self.token_counts_by_slot or ()) if count] or [0]
+
+    def _routed_counts(self, num_rows: int, slots: list[int]) -> list[int]:
+        local_counts = self._local_token_counts(num_rows)
+        return [local_counts[slot] for slot in slots]
 
     def _local_token_counts(self, num_rows: int) -> list[int]:
         """Each slot's rows among ``num_rows``: all routed tokens, or this rank's sequence-parallel shard of them."""
         counts = self.token_counts_by_slot
         assert counts is not None, "multi-LoRA slots need AdapterSlots.route_tokens before a forward"
+        assert len(counts) == len(self.adapters), f"{len(counts)} token counts for {len(self.adapters)} slots"
         total = sum(counts)
         if num_rows == total:
             return list(counts)
