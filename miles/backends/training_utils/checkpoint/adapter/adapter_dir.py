@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -200,11 +201,23 @@ def persist_adapter_dir(
             assert captured.parametrization.lora_alpha is not None, (
                 "lora_alpha must be resolved before an adapter dir is persisted"
             )
-            if directory.exists():
+            if not is_rank0() and os.path.lexists(directory):
                 raise FileExistsError(f"adapter target directory already exists: {directory}")
         with agree_on_failure_context(group=group):
-            directory.mkdir(parents=True, exist_ok=True)
-            owned = True
+            if is_rank0():
+                try:
+                    directory.mkdir(parents=True, exist_ok=False)
+                except FileExistsError as exc:
+                    raise FileExistsError(f"adapter target directory already exists: {directory}") from exc
+                owned = True
+        with agree_on_failure_context(group=group):
+            if not is_rank0() and not directory.is_dir():
+                try:
+                    directory.mkdir(parents=True, exist_ok=False)
+                    owned = True
+                except FileExistsError:
+                    if not directory.is_dir():
+                        raise
         _write_prepared_state_dict(directory, captured.state_dict, captured.step, group=group)
         if is_rank0():
             write_parametrization(directory, captured.parametrization)

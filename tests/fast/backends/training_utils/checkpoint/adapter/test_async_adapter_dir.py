@@ -1,8 +1,11 @@
 """Async host-snapshot capture and background DCP persist on a dedicated Gloo group."""
 
+import asyncio
 import threading
+import time
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -17,9 +20,11 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
     persist_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+    STEP_KEY,
     AdapterState,
     LocalShardSpec,
     RanksFailedError,
+    SnapshotIdMismatchError,
     gloo_group,
     read_adapter_state_keys,
 )
@@ -27,10 +32,21 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     tenant_digest,
     write_adapter_dir,
 )
-from miles.backends.training_utils.checkpoint.adapter.parametrization import AdapterParametrization
+from miles.backends.training_utils.checkpoint.adapter.parametrization import (
+    PARAMETRIZATION_FILENAME,
+    AdapterParametrization,
+)
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
+from miles.ray.train.cell import TrainerCell
+from miles.ray.train.cell_state import StateAllocatedAlive
+from miles.utils import reloadable_process_group as rpg
+from miles.utils.async_utils import CancellableTasks
 from miles.utils.distributed_utils import init_gloo_group
+from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
+from miles.utils.workers.rpc.client.misc import RpcWorkerCallError
+from miles.utils.workers.rpc.common.protocol import exception_type_name
+from miles.utils.workers.worker_handle import BaseWorkerHandle, WorkerUnreachableError
 
 MODULE = "model.layers.0.self_attn.q_proj"
 RUN = AdapterParametrization("m", 2, 4.0, "canonical_lora", (MODULE,), False)
@@ -230,3 +246,311 @@ def test_persist_adapter_dir_disables_cuda_copy_ahead_on_filesystem_writer(
     persist_adapter_dir(captured, tmp_path / "no-cuda-copy-ahead")
     assert len(seen_writers) == 1
     assert seen_writers[0].per_thread_copy_ahead == 0
+
+
+def test_persist_adapter_dir_step_tensor_stays_on_cpu_under_ambient_default_device(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured = capture_adapter_dir(MutableFakeMembers(), 0, RUN)
+    seen_step_devices: list[torch.device] = []
+    original_save = dcp.save
+
+    def spy_save(state_dict, *args, **kwargs):
+        seen_step_devices.append(state_dict[STEP_KEY].device)
+        assert all(
+            v.device.type == "cpu" for v in state_dict.values() if isinstance(v, torch.Tensor)
+        )
+        return original_save(state_dict, *args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", spy_save)
+    torch.set_default_device("meta")
+    try:
+        persist_adapter_dir(captured, tmp_path / "meta-default-device")
+    finally:
+        torch.set_default_device("cpu")
+    assert seen_step_devices == [torch.device("cpu")]
+
+
+def test_persist_adapter_dir_competing_writers_preserve_winners_checkpoint(tmp_path: Path) -> None:
+    captured = capture_adapter_dir(MutableFakeMembers(), 0, RUN)
+    target = tmp_path / "shared-target"
+    barrier = threading.Barrier(2)
+    orig_mkdir = Path.mkdir
+
+    def synchronized_mkdir(self: Path, *args, **kwargs):
+        if self == target:
+            barrier.wait(timeout=5)
+        return orig_mkdir(self, *args, **kwargs)
+
+    results: list[tuple[str, BaseException | None]] = []
+    lock = threading.Lock()
+
+    def run_writer(name: str) -> None:
+        err: BaseException | None = None
+        try:
+            persist_adapter_dir(captured, target)
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+        with lock:
+            results.append((name, err))
+
+    with patch.object(Path, "mkdir", synchronized_mkdir):
+        threads = [threading.Thread(target=run_writer, args=(f"w-{i}",)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            assert not t.is_alive()
+
+    succeeded = [name for name, err in results if err is None]
+    failed = [(name, err) for name, err in results if err is not None]
+    assert len(succeeded) == 1
+    assert len(failed) == 1
+    assert isinstance(failed[0][1], RanksFailedError)
+    assert isinstance(failed[0][1].__cause__, FileExistsError)
+
+    loader = MutableFakeMembers()
+    assert load_adapter_source(target, loader, 0, RUN, TARGETS, load_optimizer=True) == RUN
+    assert loader.imported is not None and loader.imported.step == 5
+
+
+def _multinode_separate_mounts_worker(
+    rank: int, world_size: int, port: int, *, root: str, fail_save: bool
+) -> None:
+    init_gloo(rank, world_size, port=port)
+    init_gloo_group()
+    ckpt_group = dist.new_group(backend="gloo")
+    captured = capture_adapter_dir(MutableFakeMembers(), 0, RUN)
+    # Each rank sees an isolated node-local mount path for the same logical target.
+    local_target = Path(root) / f"node-{rank}" / "ckpt"
+    original_save = dcp.save
+    if fail_save:
+        def failing_save(*args, **kwargs):
+            raise CheckpointException("save", {rank: (OSError("volume error"), None)})
+
+        dcp.save = failing_save
+    try:
+        if fail_save:
+            with pytest.raises(RanksFailedError, match="CheckpointException"):
+                persist_adapter_dir(captured, local_target, group=ckpt_group, snapshot_id="snap-mn")
+            assert not local_target.exists()
+        else:
+            persist_adapter_dir(captured, local_target, group=ckpt_group, snapshot_id="snap-mn")
+            assert (local_target / "adapter_state").is_dir()
+    finally:
+        dcp.save = original_save
+    dist.destroy_process_group()
+
+
+def test_persist_adapter_dir_supports_multinode_separate_mounts(tmp_path: Path) -> None:
+    ok_root = tmp_path / "ok"
+    run_multiprocess(partial(_multinode_separate_mounts_worker, root=str(ok_root), fail_save=False))
+    assert (ok_root / "node-0" / "ckpt" / PARAMETRIZATION_FILENAME).is_file()
+    assert (ok_root / "node-1" / "ckpt" / "adapter_state").is_dir()
+
+    fail_root = tmp_path / "fail"
+    run_multiprocess(partial(_multinode_separate_mounts_worker, root=str(fail_root), fail_save=True))
+    assert not (fail_root / "node-0" / "ckpt").exists()
+    assert not (fail_root / "node-1" / "ckpt").exists()
+
+
+def _gloo_error_no_cuda_worker(rank: int, world_size: int, port: int) -> None:
+    init_gloo(rank, world_size, port=port)
+    rpg.monkey_patch_torch_dist()
+    ckpt_group = dist.new_group(backend="gloo")
+    accelerator_calls: list[str] = []
+
+    def fail_if_called(name: str):
+        def _hook(*args, **kwargs):
+            accelerator_calls.append(name)
+            raise AssertionError(f"accelerator API {name} must not be called on Gloo collective errors")
+
+        return _hook
+
+    with (
+        patch.object(torch.accelerator, "is_available", return_value=True),
+        patch.object(torch.accelerator, "current_device_index", side_effect=fail_if_called("current_device_index")),
+        patch.object(torch.accelerator, "get_memory_info", side_effect=fail_if_called("get_memory_info")),
+        patch.object(torch.accelerator, "memory_allocated", side_effect=fail_if_called("memory_allocated")),
+        patch.object(torch.accelerator, "memory_reserved", side_effect=fail_if_called("memory_reserved")),
+    ):
+        with pytest.raises(IndexError):
+            dist.all_gather_object([], f"snap-{rank}", group=ckpt_group)
+        assert accelerator_calls == []
+
+    # Even on a non-CPU group, a failing print_memory diagnostic must never obscure the collective error.
+    class FakeNcclGroup:
+        def _get_backend_name(self) -> str:
+            return "nccl"
+
+    with (
+        patch.object(torch.accelerator, "is_available", return_value=True),
+        patch.object(rpg, "print_memory", side_effect=RuntimeError("cuda diagnostic broken")),
+    ):
+        with pytest.raises(KeyError, match="original-collective-error"):
+            with rpg._wrap_low_level_call(group=FakeNcclGroup()):
+                raise KeyError("original-collective-error")
+
+    dist.destroy_process_group()
+
+
+def test_gloo_collective_error_does_not_query_accelerator_memory() -> None:
+    run_multiprocess(_gloo_error_no_cuda_worker, world_size=2)
+
+
+class _FakePersistHandle(BaseWorkerHandle):
+    def __init__(self, behavior) -> None:
+        self._behavior = behavior
+        self.killed = False
+
+    async def wait_ready(self, *, timeout: float, allow_server_uuid_change: bool = False) -> None:
+        return None
+
+    async def probe_is_dead(self) -> bool:
+        return self.killed
+
+    async def persist_slot_checkpoint(self, **kwargs) -> str:
+        return await self._behavior(**kwargs)
+
+    async def kill_self(self) -> None:
+        self.killed = True
+
+    async def wait_dead(self, *, timeout: float) -> None:
+        assert self.killed
+
+
+def _make_fake_cell(handles: list[_FakePersistHandle]) -> TrainerCell:
+    cell = TrainerCell.__new__(TrainerCell)
+    cell.cell_id = "cell-0"
+    cell.cell_index = 0
+    cell._disposed = False
+    cell._cancellabel_tasks = CancellableTasks()
+    cell._state = StateAllocatedAlive(
+        worker_handles=handles,
+        indep_dp_info=IndepDPInfo.create_trivial(),
+    )
+    return cell
+
+
+@pytest.mark.parametrize(
+    ("expected_type", "make_error"),
+    [
+        (RanksFailedError, lambda: RanksFailedError("adapter checkpoint failed: rank 0: FileExistsError: already exists")),
+        (RanksFailedError, lambda: RanksFailedError("adapter checkpoint failed: rank 0: KeyError: unknown checkpoint snapshot")),
+        (SnapshotIdMismatchError, lambda: SnapshotIdMismatchError("ranks disagree on snapshot_id: ['s1', 's2']")),
+        (
+            RpcWorkerCallError,
+            lambda: RpcWorkerCallError(
+                "failed remotely", error_type=exception_type_name(RanksFailedError)
+            ),
+        ),
+    ],
+    ids=["existing_dir", "duplicate_persist_unknown_snapshot", "snapshot_mismatch", "rpc_ranks_failed"],
+)
+def test_trainer_cell_agreed_persist_errors_leave_cell_alive(expected_type, make_error) -> None:
+    async def fail_agreed(**_kwargs) -> str:
+        raise make_error()
+
+    handles = [_FakePersistHandle(fail_agreed) for _ in range(2)]
+    cell = _make_fake_cell(handles)
+
+    with pytest.raises(expected_type):
+        asyncio.run(
+            cell.execute(
+                "persist_slot_checkpoint",
+                kill_on_failure=True,
+                agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+                timeout=5.0,
+                snapshot_id="snap-1",
+                directory="/tmp/ckpt",
+            )
+        )
+
+    assert cell.is_alive
+    assert not cell.is_errored
+    assert all(not h.killed for h in handles)
+
+
+def test_trainer_cell_fatal_persist_errors_kill_cell_and_fail_fast() -> None:
+    async def run() -> None:
+        # 1. Worker death on rank 0 while rank 1 is hung fails fast instead of waiting for timeout.
+        never = asyncio.Event()
+
+        async def dead_rank(**_kwargs) -> str:
+            raise WorkerUnreachableError("rank 0 died")
+
+        async def hung_rank(**_kwargs) -> str:
+            await never.wait()
+            return "/tmp/ckpt"
+
+        handles = [_FakePersistHandle(dead_rank), _FakePersistHandle(hung_rank)]
+        cell = _make_fake_cell(handles)
+        start = time.monotonic()
+        with pytest.raises(WorkerUnreachableError, match="rank 0 died"):
+            await cell.execute(
+                "persist_slot_checkpoint",
+                kill_on_failure=True,
+                agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+                timeout=10.0,
+                snapshot_id="snap-1",
+                directory="/tmp/ckpt",
+            )
+        assert time.monotonic() - start < 2.0
+        assert cell.is_errored
+        assert all(h.killed for h in handles)
+
+        # 2. Timeout (hung Gloo collective) kills the cell.
+        handles = [_FakePersistHandle(hung_rank) for _ in range(2)]
+        cell = _make_fake_cell(handles)
+        with pytest.raises(TimeoutError):
+            await cell.execute(
+                "persist_slot_checkpoint",
+                kill_on_failure=True,
+                agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+                timeout=0.05,
+                snapshot_id="snap-1",
+                directory="/tmp/ckpt",
+            )
+        assert cell.is_errored
+        assert all(h.killed for h in handles)
+
+        # 3. Non-agreed RuntimeError (e.g., Gloo transport failure) kills the cell.
+        async def gloo_boom(**_kwargs) -> str:
+            raise RuntimeError("gloo socket closed")
+
+        handles = [_FakePersistHandle(gloo_boom) for _ in range(2)]
+        cell = _make_fake_cell(handles)
+        with pytest.raises(RuntimeError, match="gloo socket closed"):
+            await cell.execute(
+                "persist_slot_checkpoint",
+                kill_on_failure=True,
+                agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+                timeout=5.0,
+                snapshot_id="snap-1",
+                directory="/tmp/ckpt",
+            )
+        assert cell.is_errored
+        assert all(h.killed for h in handles)
+
+        # 4. Disagreement (rank 0 raises agreed error, rank 1 succeeds) kills the cell.
+        async def fail_agreed(**_kwargs) -> str:
+            raise RanksFailedError("only rank 0 failed")
+
+        async def ok_rank(**_kwargs) -> str:
+            return "/tmp/ckpt"
+
+        handles = [_FakePersistHandle(fail_agreed), _FakePersistHandle(ok_rank)]
+        cell = _make_fake_cell(handles)
+        with pytest.raises(RanksFailedError, match="only rank 0 failed"):
+            await cell.execute(
+                "persist_slot_checkpoint",
+                kill_on_failure=True,
+                agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+                timeout=5.0,
+                snapshot_id="snap-1",
+                directory="/tmp/ckpt",
+            )
+        assert cell.is_errored
+        assert all(h.killed for h in handles)
+
+    asyncio.run(run())

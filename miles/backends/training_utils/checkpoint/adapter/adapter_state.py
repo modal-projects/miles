@@ -99,6 +99,10 @@ class RanksFailedError(RuntimeError):
     pass
 
 
+class SnapshotIdMismatchError(ValueError):
+    pass
+
+
 def raise_if_any_rank_failed(error: BaseException | None, *, group: dist.ProcessGroup | None = None) -> None:
     if isinstance(error, RanksFailedError):
         # every rank raised it from the same agreement; gathering it again would nest N copies of it
@@ -138,7 +142,7 @@ def agree_on_snapshot_id(snapshot_id: str, *, group: dist.ProcessGroup | None = 
     ids = [None] * dist.get_world_size()
     dist.all_gather_object(ids, snapshot_id, group=_resolve_group(group))
     if len(set(ids)) != 1:
-        raise ValueError(f"ranks disagree on snapshot_id: {ids}")
+        raise SnapshotIdMismatchError(f"ranks disagree on snapshot_id: {ids}")
 
 
 def _agree_on_step(step: int | None, *, group: dist.ProcessGroup | None = None) -> int:
@@ -260,7 +264,7 @@ def _write_prepared_state_dict(
     with agree_on_failure_context(group=group):
         save_dict = dict(state_dict)
         if is_rank0():
-            save_dict[STEP_KEY] = torch.tensor(step, dtype=torch.int64)
+            save_dict[STEP_KEY] = torch.tensor(step, dtype=torch.int64, device="cpu")
     storage_writer = dcp.FileSystemWriter(
         directory / ADAPTER_STATE_DIRNAME,
         # Snapshot tensors are already on CPU; disable CUDA copy-ahead so a
@@ -283,7 +287,7 @@ def _save_adapter_state(directory: Path, state: AdapterState, *, group: dist.Pro
 def _load_adapter_state(directory: Path, template: AdapterState) -> int:
     """Fill ``template``'s tensors in place (its local shards are those tensors); returns the saved step."""
     state_dict = _agreed_state_dict(template, for_save=False)
-    state_dict[STEP_KEY] = torch.tensor(0, dtype=torch.int64)
+    state_dict[STEP_KEY] = torch.tensor(0, dtype=torch.int64, device="cpu")
     dcp.load(
         state_dict,
         checkpoint_id=directory / ADAPTER_STATE_DIRNAME,

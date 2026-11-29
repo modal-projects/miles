@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import RanksFailedError, SnapshotIdMismatchError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
@@ -600,6 +601,7 @@ class TrainerController:
         return await cell.execute(
             "persist_slot_checkpoint",
             kill_on_failure=True,
+            agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
             timeout=timeout,
             snapshot_id=snapshot_id,
             directory=directory,

@@ -50,7 +50,7 @@ def monkey_patch_torch_dist():
         def new_function(*args, **kwargs):
             args = tuple([arg.group if isinstance(arg, ReloadableProcessGroup) else arg for arg in args])
             kwargs = {k: (v.group if isinstance(v, ReloadableProcessGroup) else v) for k, v in kwargs.items()}
-            with _wrap_low_level_call():
+            with _wrap_low_level_call(group=_extract_process_group(args, kwargs)):
                 return func(*args, **kwargs)
 
         return new_function
@@ -177,7 +177,7 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
         inner = self.group
         if inner is None:
             raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
-        with _wrap_low_level_call():
+        with _wrap_low_level_call(group=inner):
             return getattr(inner, method)(
                 *args, **kwargs
             )  # config-access-exempt: attribute selected at runtime from method
@@ -308,12 +308,46 @@ def reload_process_groups():
     ReloadableProcessGroup.reload_process_groups()
 
 
+_CPU_ONLY_BACKENDS = frozenset({"gloo", "mpi", "fake"})
+
+
+def _extract_process_group(args: tuple, kwargs: dict) -> dist.ProcessGroup | None:
+    group = kwargs.get("group")
+    if isinstance(group, dist.ProcessGroup):
+        return group
+    for arg in args:
+        if isinstance(arg, dist.ProcessGroup):
+            return arg
+    return None
+
+
+def _is_cpu_only_group(group: dist.ProcessGroup | None) -> bool:
+    if group is None:
+        if not dist.is_initialized():
+            return True
+        try:
+            group = dist.distributed_c10d._get_default_group()
+        except Exception:
+            return True
+    get_backend_name = getattr(group, "_get_backend_name", None)
+    if callable(get_backend_name):
+        try:
+            return str(get_backend_name()).lower() in _CPU_ONLY_BACKENDS
+        except Exception:
+            return True
+    return False
+
+
 @contextmanager
-def _wrap_low_level_call():
+def _wrap_low_level_call(group: dist.ProcessGroup | None = None):
     try:
         yield
     except Exception as e:
-        mem_info = print_memory("after torch distributed error")
-        if hasattr(e, "add_note"):  # config-access-exempt: exception notes are unavailable on older Python versions
-            e.add_note(f"{mem_info=}")
+        if not _is_cpu_only_group(group) and torch.accelerator.is_available():
+            try:
+                mem_info = print_memory("after torch distributed error")
+                if hasattr(e, "add_note"):  # config-access-exempt: exception notes are unavailable on older Python versions
+                    e.add_note(f"{mem_info=}")
+            except Exception:
+                logger.debug("Failed to log accelerator memory after distributed error", exc_info=True)
         raise

@@ -196,6 +196,10 @@ class TestTheConcreteBackends:
 
 
 def test_trainer_controller_persist_and_execute_slot_rank0() -> None:
+    from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+        RanksFailedError,
+        SnapshotIdMismatchError,
+    )
     from miles.ray.train.group import TrainerController
 
     exec_calls: list[tuple[str, dict]] = []
@@ -230,6 +234,7 @@ def test_trainer_controller_persist_and_execute_slot_rank0() -> None:
             "persist_slot_checkpoint",
             {
                 "kill_on_failure": True,
+                "agreed_error_types": (RanksFailedError, SnapshotIdMismatchError),
                 "timeout": 45.0,
                 "snapshot_id": "snap-1",
                 "directory": "/tmp/s1",
