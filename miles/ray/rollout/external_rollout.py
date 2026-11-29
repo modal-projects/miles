@@ -1,4 +1,4 @@
-"""An external rollout service's API on --rollout-external-url: /info, /start, /versions and /status."""
+"""An external rollout service's API on --rollout-external-url: /info, weights, adapters, steps and load."""
 
 import asyncio
 import json
@@ -12,6 +12,8 @@ from miles.utils.http_utils import TCP_KEEPALIVE, _post, rollout_external_header
 logger = logging.getLogger(__name__)
 
 _STATUS_POLL_S = 5
+_RUN_POLL_S = 60
+_REPORT_TIMEOUT_S = 30
 _ENGINE_STATS = {"prepare": ("read_s", "staging_capacity"), "apply": ("gpu_s",)}
 
 
@@ -29,6 +31,8 @@ class ExternalRollout:
         self._url = url.rstrip("/")
         self._start: dict | None = None
         self._served: int | None = None
+        self._publication: dict | None = None
+        self._run_poll: asyncio.Task | None = None
 
     async def inference_url(self) -> str:
         """Discovers the inference base URL via GET /info; falls back to this URL on 404 or omission."""
@@ -50,20 +54,17 @@ class ExternalRollout:
             reply = await self._call("/start", {"version": version, **publication_field})
             self._start = {"start": version, "start_id": reply["start_id"]}
             logger.info(f"waiting for the external rollout to serve version {version}")
-            # A control service restarted before any version learns the run from this poll, the publication with it.
-            run = {**self._start, "head": version}
-            if publication is not None:
-                run["publication"] = json.dumps(publication)
-            status = f"/status?{urlencode(run)}"
+            status = self._status(version, publication)
             while not (await self._call(status, None))["serving"].get(str(version)):
                 await asyncio.sleep(_STATUS_POLL_S)
             logger.info(f"the external rollout serves version {version}")
-            self._served = version
+            self._served, self._publication = version, publication
+            self._run_poll = asyncio.create_task(self._poll_run())
             return {}
         reply = await self._call(
             "/versions", {"version": version, "base_version": self._served, **self._start, **publication_field}
         )
-        self._served = version
+        self._served, self._publication = version, publication
         stats = [engine["stats"] or {} for engine in reply["engines"].values()]
         scalar_keys = sorted(
             {
@@ -91,6 +92,46 @@ class ExternalRollout:
     async def publish_adapter(self, path: str, *, mode: str = "snapshot", withdrawn: bool = False) -> None:
         """Returns once every serving engine applies the adapter change at `path` under `mode`."""
         await self._call("/adapters", {"path": path, "mode": mode, "withdrawn": withdrawn, **self._start})
+
+    async def report_step(self, step: dict[str, float]) -> None:
+        """Reports one closed training step for engine sizing; a failed report loses only that step."""
+        try:
+            async with asyncio.timeout(_REPORT_TIMEOUT_S):
+                await self._call("/steps", step)
+        except Exception as error:
+            logger.warning(f"the external rollout did not take a training step: {error!r}")
+
+    async def report_load(self, load: dict[str, float | None]) -> dict[str, int | None] | None:
+        """Reports producer output/holds (or `{}` to only poll) and returns serving engine load."""
+        try:
+            async with asyncio.timeout(_REPORT_TIMEOUT_S):
+                reply = await self._call("/load", load)
+        except Exception as error:
+            logger.warning(f"the external rollout did not take a load report: {error!r}")
+            return None
+        if reply.get("capacity") is None:
+            return None
+        return {
+            "capacity": int(reply["capacity"]),
+            "running": int(reply["running"]) if reply.get("running") is not None else 0,
+            "queued": int(reply["queued"]) if reply.get("queued") is not None else 0,
+        }
+
+    def _status(self, head: int, publication: dict | None) -> str:
+        # A control service restarted at any point learns the run from this poll, the head's publication with it.
+        run = {**self._start, "head": head}
+        if publication is not None:
+            run["publication"] = json.dumps(publication)
+        return f"/status?{urlencode(run)}"
+
+    async def _poll_run(self) -> None:
+        while True:
+            await asyncio.sleep(_RUN_POLL_S)
+            try:
+                async with asyncio.timeout(_REPORT_TIMEOUT_S):
+                    await self._call(self._status(self._served, self._publication), None)
+            except Exception as error:
+                logger.warning(f"the external rollout did not answer the run's status poll: {error!r}")
 
     async def _call(self, path: str, body: dict | None) -> dict:
         # A reply slower than its web endpoint allows may come back as a redirect to where it will appear.

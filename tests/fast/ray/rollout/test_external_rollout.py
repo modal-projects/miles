@@ -8,6 +8,8 @@ from miles.ray.rollout import external_rollout
 from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.utils import http_utils
 
+_REAL_SLEEP, _RUN_POLL = asyncio.sleep, ExternalRollout._poll_run
+
 
 @pytest.fixture
 def service(monkeypatch: pytest.MonkeyPatch):
@@ -34,7 +36,12 @@ def service(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
     monkeypatch.setattr(external_rollout, "_STATUS_POLL_S", 0)
+    monkeypatch.setattr(ExternalRollout, "_poll_run", _no_run_poll)
     return replies, requests
+
+
+async def _no_run_poll(self):
+    pass
 
 
 def _serve(rollout: ExternalRollout, *versions: int) -> dict:
@@ -187,6 +194,71 @@ def test_publish_adapter_sends_path_mode_withdrawn_and_start(service):
             "start_id": "s1",
         },
     )
+
+
+def test_a_training_step_goes_to_the_service(service):
+    replies, requests = service
+    replies["/steps"] = [(200, {})]
+    step = {"seconds": 30.0, "waited": 4.0, "consumed": 2}
+
+    asyncio.run(ExternalRollout("https://control").report_step(step))
+
+    assert [(method, path, body) for method, path, body, _ in requests] == [("POST", "/steps", step)]
+
+
+def test_a_step_the_service_refuses_is_only_logged(service, caplog):
+    replies, _ = service
+    replies["/steps"] = [(404, {"detail": "Not Found"})]
+
+    asyncio.run(ExternalRollout("https://control").report_step({"seconds": 1.0}))
+
+    assert "did not take a training step" in caplog.text
+
+
+def test_the_rollouts_output_goes_to_the_service_which_replies_its_load(service, caplog):
+    replies, requests = service
+    replies["/load"] = [
+        (200, {"capacity": 96, "running": 80, "queued": 4}),
+        (200, {}),
+        (404, {"detail": "Not Found"}),
+    ]
+    load = {"produced": 2}
+
+    got = [asyncio.run(ExternalRollout("https://control").report_load(load)) for _ in range(3)]
+
+    assert got == [{"capacity": 96, "running": 80, "queued": 4}, None, None]
+    assert [(method, path, body) for method, path, body, _ in requests] == [("POST", "/load", load)] * 3
+    assert "did not take a load report" in caplog.text
+
+
+def test_a_load_report_the_service_never_answers_gives_up(monkeypatch, caplog):
+    async def never(self, path, body):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(external_rollout, "_REPORT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(ExternalRollout, "_call", never)
+
+    assert asyncio.run(ExternalRollout("https://control").report_load({})) is None
+    assert "did not take a load report" in caplog.text
+
+
+def test_between_versions_the_run_poll_names_the_start_the_head_and_its_publication(service, monkeypatch):
+    replies, requests = service
+    monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
+    monkeypatch.setattr(ExternalRollout, "_poll_run", _RUN_POLL)
+    monkeypatch.setattr(external_rollout, "_RUN_POLL_S", 0.01)
+    publication = {"kind": "lora", "path": "/runs/r/v3"}
+    replies.update({"/start": [(200, {"start_id": "s1"})], "/status": [(200, {"serving": {"3": 1}})] * 100})
+
+    async def serve_then_wait():
+        await ExternalRollout("https://control").serve(3, publication)
+        await asyncio.sleep(0.1)
+
+    asyncio.run(serve_then_wait())
+
+    polls = [body for _, path, body, _ in requests if path == "/status"]
+    run = {"start": "3", "start_id": "s1", "head": "3", "publication": json.dumps(publication)}
+    assert len(polls) > 2 and all(poll == run for poll in polls)
 
 
 def test_inference_url_discovers_via_info_and_falls_back_on_404_or_omission(service):

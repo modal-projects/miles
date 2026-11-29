@@ -233,6 +233,7 @@ class Sample:
 
     kv_cache_namespace: str | None = None
 
+    # Negated admission index sent as each request's priority (SGLang serves higher values first by default)
     request_priority: int | None = None
 
     non_generation_time: float = 0.0  # time spent in non-generation steps
