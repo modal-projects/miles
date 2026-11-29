@@ -261,9 +261,15 @@ def _write_prepared_state_dict(
         save_dict = dict(state_dict)
         if is_rank0():
             save_dict[STEP_KEY] = torch.tensor(step, dtype=torch.int64)
+    storage_writer = dcp.FileSystemWriter(
+        directory / ADAPTER_STATE_DIRNAME,
+        # Snapshot tensors are already on CPU; disable CUDA copy-ahead so a
+        # background thread never allocates a primary CUDA context on cuda:0.
+        per_thread_copy_ahead=0,
+    )
     dcp.save(
         save_dict,
-        checkpoint_id=directory / ADAPTER_STATE_DIRNAME,
+        storage_writer=storage_writer,
         process_group=_resolve_group(group),
         no_dist=not dist.is_initialized(),
     )

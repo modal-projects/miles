@@ -211,3 +211,22 @@ def test_persist_adapter_dir_refuses_and_preserves_existing_directory(tmp_path: 
         persist_adapter_dir(captured, existing)
     assert isinstance(exc_info.value.__cause__, FileExistsError)
     assert marker.read_text() == "do-not-delete"
+
+
+def test_persist_adapter_dir_disables_cuda_copy_ahead_on_filesystem_writer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured = capture_adapter_dir(MutableFakeMembers(), 0, RUN)
+    seen_writers: list[dcp.FileSystemWriter] = []
+    original_save = dcp.save
+
+    def spy_save(*args, **kwargs):
+        writer = kwargs.get("storage_writer")
+        assert isinstance(writer, dcp.FileSystemWriter)
+        seen_writers.append(writer)
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", spy_save)
+    persist_adapter_dir(captured, tmp_path / "no-cuda-copy-ahead")
+    assert len(seen_writers) == 1
+    assert seen_writers[0].per_thread_copy_ahead == 0
