@@ -65,10 +65,11 @@ qualification (see the E2E test in the development guide).
 | `deepseek_v2.py` | `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM` | The DeepSeek-V2 runtime that DeepSeek and GLM DSA checkpoints share: canonical name mutation, unequal Q/KV-A fusion, indexer fusion and MLA consumer views; its MLA helpers also serve mappings of other `DeepseekV2AttentionMLA` subclasses |
 | `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 dense projections, with fused rows bound as aliases, and ModelOpt NVFP4 routed experts |
 | `kimi_k3.py` | `KimiK3ForConditionalGeneration`, model type `kimi_k3` only | Kimi-K3's KDA and MLA layers, F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 routed experts |
+| `qwen3_5.py` | `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5/3.6 MoE and Qwen3.8 dense text decoders: Gated DeltaNet (`in_proj_qkvz`/`in_proj_ba`, `conv1d`, `A_log`, `dt_bias`), `GemmaRMSNorm` computed images, frozen vision tower, and static bundled MTP |
+| `glm5_next.py` | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash fused KDA, FP32-held BF16 shadows/computed images, frozen vision tower, and static bundled MTP |
+| `muse_spark.py` | `MuseSparkForConditionalGeneration` | Muse Spark BF16 text decoder (`QKVOGateParallelLinear`, `MuseSpark1xBf16Experts` TRT-LLM/Triton/PyTorch views, norm/residual computed images, frozen vision/audio towers) |
 
-The DeepSeek-V4.1 and Kimi-K3 mappings mirror SGLang main's loaders on a best-effort
-basis, as placeholders without end-to-end tests yet; end-to-end testing will start from
-them. GDN and other model mappings are not implemented.
+The Kimi-K3 mapping mirrors SGLang main's loaders on a best-effort basis without end-to-end tests yet.
 
 The dtype recorded for each tensor in the selected HF checkpoint is canonical.
 Miles may train that tensor in higher precision and casts the exported value back
