@@ -256,6 +256,8 @@ class DSAMultiLatentAttention(Attention):
                     clean_logits=self.topk_backend != "canonical",
                 )
                 topk_indices.append(topk_fn(logits, self.index_topk, starts_block, ends_block))
+                # Release the score buffer before the next block allocates its own.
+                del logits
             return torch.cat(topk_indices, dim=0).unsqueeze(1)
 
         if self.index_share:
