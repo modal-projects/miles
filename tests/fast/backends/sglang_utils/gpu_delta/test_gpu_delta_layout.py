@@ -994,6 +994,14 @@ def test_registered_architecture_builds_its_runtime_mapping():
     assert mapping.parameters.shadows is shadows
 
 
+def test_a_model_keeping_only_its_text_config_is_mapped_by_its_exact_class():
+    from miles.backends.sglang_utils.gpu_delta.models.qwen3_5 import Qwen3_5Mapping
+
+    model = type("Qwen3_5MoeForConditionalGeneration", (torch.nn.Module,), {})()
+    model.config = SimpleNamespace(architectures=None)
+    assert isinstance(model_mapping(model, None), Qwen3_5Mapping)
+
+
 @pytest.mark.parametrize("architecture", ["MistralLarge3ForCausalLM", "Glm4MoeLiteForCausalLM"])
 def test_unlisted_architecture_is_rejected_with_the_supported_list(architecture):
     with pytest.raises(ValueError, match=f"unsupported GPU delta model mapping: {architecture}; supported: "):
