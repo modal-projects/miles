@@ -125,6 +125,7 @@ def make_args(**overrides) -> Namespace:
         reward_key=None,
         rollout_sample_filter_path=None,
         buffer_filter_path=None,
+        rollout_external_url=None,
         sglang_router_ip="127.0.0.1",
         sglang_router_port=30000,
         sglang_router_request_timeout_secs=14400,
@@ -173,6 +174,303 @@ async def test_drain_collects_batch_sorted_with_metrics(monkeypatch):
     # The worker persists across calls; a second drain works on the same instance.
     output2 = await fn(train_input(rollout_id=1))
     assert len(output2.samples) == 3
+
+
+async def test_a_step_is_reported_as_the_trainer_asks_for_its_next_batch(monkeypatch):
+    reports, release = [], asyncio.Event()
+
+    async def report_step(self, step):
+        reports.append(step)
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        if group[0].group_index > 1002:
+            await release.wait()
+        for sample in group:
+            sample.status = Sample.Status.COMPLETED
+        return group
+
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_step", report_step)
+    fn = make_fn(monkeypatch, make_args(rollout_external_url="https://control"), FakeDataSource(), generate)
+    await fn(train_input(rollout_id=0))
+    assert reports == []
+
+    drain = asyncio.create_task(fn(train_input(rollout_id=1)))
+    await asyncio.sleep(0.05)
+
+    assert [report["consumed"] for report in reports] == [2]
+    release.set()
+    await drain
+    await fn.dispose()
+
+
+async def test_load_polling_reports_producer_every_fourth_tick(monkeypatch):
+    payloads, tick_ev, real_sleep = [], asyncio.Event(), asyncio.sleep
+
+    async def report_load(self, load):
+        payloads.append(load)
+        return {"capacity": 4, "running": 4, "queued": 0}
+
+    async def sleep(delay, *args):
+        if delay != fully_async._POLL_INTERVAL_S:
+            return await real_sleep(delay, *args)
+        await tick_ev.wait()
+        tick_ev.clear()
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        if group[0].group_index > 1002:
+            await asyncio.Event().wait()
+        for sample in group:
+            sample.status = Sample.Status.COMPLETED
+        return group
+
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    fn = make_fn(monkeypatch, make_args(rollout_external_url="https://control"), FakeDataSource(), generate)
+    await fn(train_input(rollout_id=0))
+    await real_sleep(0.05)
+
+    # 3 intermediate polls send {} (no producer report); 4th sends full producer report.
+    for _ in range(4):
+        tick_ev.set()
+        await real_sleep(0.02)
+
+    assert "produced" in payloads[0] and payloads[0]["produced"] == 0
+    assert payloads[1:4] == [{}, {}, {}]
+    assert payloads[4]["produced"] == 2
+    assert payloads[4]["lifetime"] is not None and payloads[4]["lifetime"] >= 0
+    await fn.dispose()
+
+
+async def test_scale_up_wakes_worker_immediately_without_waiting_for_completion(monkeypatch):
+    """Capacity jump wakes _worker_loop immediately while existing groups are still in flight."""
+    load_reply = {"capacity": 4, "running": 4, "queued": 0}
+    tick_ev, real_sleep = asyncio.Event(), asyncio.sleep
+    started: list[int] = []
+
+    async def report_load(self, load):
+        return dict(load_reply)
+
+    async def sleep(delay, *args):
+        if delay != fully_async._POLL_INTERVAL_S:
+            return await real_sleep(delay, *args)
+        await tick_ev.wait()
+        tick_ev.clear()
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        started.append(group[0].group_index)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fully_async, "_PACE_HORIZON_S", 0.0)
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    args = make_args(rollout_external_url="https://control", async_max_concurrent_samples=16)
+    fn = make_fn(monkeypatch, args, FakeDataSource(), generate)
+    drain = asyncio.create_task(fn(train_input(rollout_id=0)))
+    await real_sleep(0.05)
+    assert len(started) == 2
+
+    # Scale capacity 4 -> 8 while both existing groups stay blocked forever.
+    load_reply["capacity"] = 8
+    tick_ev.set()
+    await real_sleep(0.05)
+    assert len(started) == 4
+    drain.cancel()
+    await fn.dispose()
+
+
+async def test_zero_capacity_holds_admissions_until_engine_serves(monkeypatch):
+    load_reply = {"capacity": 0, "running": 0, "queued": 0}
+    tick_ev, real_sleep = asyncio.Event(), asyncio.sleep
+    started: list[int] = []
+
+    async def report_load(self, load):
+        return dict(load_reply)
+
+    async def sleep(delay, *args):
+        if delay != fully_async._POLL_INTERVAL_S:
+            return await real_sleep(delay, *args)
+        await tick_ev.wait()
+        tick_ev.clear()
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        started.append(group[0].group_index)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fully_async, "_PACE_HORIZON_S", 0.0)
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    args = make_args(rollout_external_url="https://control", async_max_concurrent_samples=16)
+    fn = make_fn(monkeypatch, args, FakeDataSource(), generate)
+    drain = asyncio.create_task(fn(train_input(rollout_id=0)))
+    await real_sleep(0.05)
+    assert started == []
+
+    load_reply.update(capacity=4, running=0, queued=0)
+    tick_ev.set()
+    await real_sleep(0.05)
+    assert len(started) == 2
+    drain.cancel()
+    await fn.dispose()
+
+
+async def test_aimd_adapts_k_with_deadband_and_freezes_when_held_or_settling(monkeypatch):
+    load_reply = {"capacity": 16, "running": 8, "queued": 0}
+
+    async def report_load(self, load):
+        return dict(load_reply)
+
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    args = make_args(rollout_external_url="https://control", async_max_concurrent_samples=256)
+    fn = make_fn(monkeypatch, args, FakeDataSource())
+
+    # Initial poll sets capacity=16 (polls_since_capacity_change=0).
+    await fn._refresh_load(report_producer=True)
+    assert fn._k_per_slot == pytest.approx(1.0)
+
+    # 3 more polls -> 4 total since capacity change, avg run=50% < 75%, q=0% -> k steps up x1.15.
+    for i in range(4):
+        await fn._refresh_load(report_producer=(i == 3))
+    assert fn._k_per_slot == pytest.approx(1.15)
+
+    # Held >= 1s freezes k even when underfilled.
+    fn._held_seconds = 5.0
+    for i in range(4):
+        await fn._refresh_load(report_producer=(i == 3))
+    assert fn._k_per_slot == pytest.approx(1.15)
+
+    # Queue > 25% steps k down x0.85 (clamped to _K_MIN=1.0).
+    load_reply.update(running=16, queued=8)
+    for i in range(4):
+        await fn._refresh_load(report_producer=(i == 3))
+    assert fn._k_per_slot == pytest.approx(1.0)
+
+    # Capacity change resets settle counter so k does not move before 4 settled polls.
+    load_reply.update(capacity=32, running=4, queued=0)
+    await fn._refresh_load(report_producer=True)
+    assert fn._polls_since_capacity_change == 0
+    assert fn._k_per_slot == pytest.approx(1.0)
+
+
+async def test_admission_pacer_spreads_large_burst_without_marking_held(monkeypatch):
+    started: list[int] = []
+
+    async def report_load(self, load):
+        return {"capacity": 16, "running": 0, "queued": 0}
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        started.append(group[0].group_index)
+        await asyncio.Event().wait()
+
+    # Budget=16, n=2 -> initial burst=4 (2 groups); remaining 6 groups paced over 0.3 s (~0.0375 s/group).
+    monkeypatch.setattr(fully_async, "_PACE_HORIZON_S", 0.3)
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    args = make_args(rollout_external_url="https://control", async_max_concurrent_samples=16)
+    fn = make_fn(monkeypatch, args, FakeDataSource(), generate)
+    drain = asyncio.create_task(fn(train_input(rollout_id=0)))
+    await asyncio.sleep(0.02)
+    # Initial burst submits only 2 groups immediately, not all 8.
+    assert 2 <= len(started) < 8
+
+    await asyncio.sleep(0.45)
+    assert len(started) == 8
+    # Pacing wait must not be reported as an external hold.
+    assert fn._producer_report()["held"] < 0.05
+    drain.cancel()
+    await fn.dispose()
+
+
+async def test_admission_pacer_does_not_throttle_steady_state_replacement_on_fast_groups(monkeypatch):
+    """Completing groups credit pace tokens immediately so fast (L << 45 s) workloads keep full throughput."""
+    completed = 0
+
+    async def report_load(self, load):
+        return {"capacity": 4, "running": 4, "queued": 0}
+
+    async def fast_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        nonlocal completed
+        await asyncio.sleep(0.01)
+        for sample in group:
+            sample.status = Sample.Status.COMPLETED
+            if sample_done_callback is not None:
+                sample_done_callback()
+        completed += 1
+        return group
+
+    # Keep the real 45 s horizon; without completion credit, 6 groups would take ~45 s instead of <0.3 s.
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    args = make_args(rollout_external_url="https://control", rollout_batch_size=3, async_max_concurrent_samples=16)
+    fn = make_fn(monkeypatch, args, FakeDataSource(), fast_generate)
+    output1 = await asyncio.wait_for(fn(train_input(rollout_id=0)), timeout=2.0)
+    output2 = await asyncio.wait_for(fn(train_input(rollout_id=1)), timeout=2.0)
+    assert len(output1.samples) == 3 and len(output2.samples) == 3 and completed >= 6
+    await fn.dispose()
+
+
+async def test_without_an_external_rollout_admission_follows_own_engines_load(monkeypatch):
+    async def worker_urls(args):
+        return ["http://engine-0", "http://engine-1"]
+
+    async def loads(url):
+        return {"loads": [{"max_running_requests": 2, "num_running_reqs": 0, "num_waiting_reqs": 0}]}
+
+    started = []
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        started.append(group[0].group_index)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fully_async, "get_worker_urls", worker_urls)
+    monkeypatch.setattr(fully_async, "get", loads)
+    fn = make_fn(monkeypatch, make_args(async_max_concurrent_samples=16), FakeDataSource(), generate)
+    drain = asyncio.create_task(fn(train_input(rollout_id=0)))
+    await asyncio.sleep(0.05)
+
+    assert len(started) == 4 // N_SAMPLES_PER_PROMPT
+    drain.cancel()
+    await fn.dispose()
+
+
+@pytest.mark.parametrize("reported, held", [(4, False), (64, True)])
+async def test_waiting_for_engine_capacity_is_not_held_but_args_bound_is(monkeypatch, reported, held):
+    reports, tick_ev, real_sleep = [], asyncio.Event(), asyncio.sleep
+
+    async def report_load(self, load):
+        if "held" in load:
+            reports.append(load)
+        return {"capacity": reported, "running": reported, "queued": 0}
+
+    async def sleep(delay, *args):
+        if delay != fully_async._POLL_INTERVAL_S:
+            return await real_sleep(delay, *args)
+        await tick_ev.wait()
+        tick_ev.clear()
+
+    async def generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fully_async, "_PACE_HORIZON_S", 0.0)
+    monkeypatch.setattr(fully_async.ExternalRollout, "report_load", report_load)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    args = make_args(rollout_external_url="https://control", async_max_concurrent_samples=16)
+    fn = make_fn(monkeypatch, args, FakeDataSource(), generate)
+    drain = asyncio.create_task(fn(train_input(rollout_id=0)))
+    await real_sleep(0.06)
+
+    for _ in range(4):
+        tick_ev.set()
+        await real_sleep(0.01)
+
+    assert (reports[-1]["held"] >= 0.04) is held
+    drain.cancel()
+    await fn.dispose()
+
+
+async def test_each_admitted_group_carries_monotone_request_priority(monkeypatch):
+    fn = make_fn(monkeypatch, make_args(rollout_batch_size=3), FakeDataSource())
+
+    output = await fn(train_input(rollout_id=0))
+
+    assert [[sample.request_priority for sample in group] for group in output.samples] == [[0, 0], [-1, -1], [-2, -2]]
 
 
 async def test_eval_without_fleet_pauses_producer(monkeypatch):
