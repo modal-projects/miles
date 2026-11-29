@@ -411,6 +411,13 @@ def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
     )
 
 
+def get_export_lora_targets(hf_config: dict, modules: tuple[str, ...]) -> HfLoraTargets:
+    """Recorded HF paths suffice for ordinary linears and numbered experts of unregistered architectures."""
+    if hf_config["model_type"] in _HF_LORA_MODELS:
+        return get_hf_lora_targets(hf_config)
+    return HfLoraTargets((), tuple(m for m in modules if ".experts." in m), ())
+
+
 def resolve_hf_lora_targets(
     hf_config: dict, *, target_modules: list[str] | None = None, whole_fused: bool = False
 ) -> list[str]:

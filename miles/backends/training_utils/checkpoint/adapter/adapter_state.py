@@ -1,5 +1,6 @@
 """``adapter_state/``: fp32 adapter weights, Adam moments and step as plain DCP, keyed by HF module path."""
 
+import math
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -280,3 +281,31 @@ def read_adapter_state_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     """Global shapes of the stored weights, by HF key."""
     metadata = dcp.FileSystemReader(directory / ADAPTER_STATE_DIRNAME).read_metadata().state_dict_metadata
     return {name.removesuffix(".weight"): tuple(metadata[name].size) for name in metadata if name.endswith(".weight")}
+
+
+class ExportStateReader:
+    """Read one DCP weight into BF16 file-backed storage, reusable across expert slices."""
+
+    def __init__(self, directory: Path, scratch: Path):
+        self.reader = dcp.FileSystemReader(directory / ADAPTER_STATE_DIRNAME)
+        self.metadata = self.reader.read_metadata()
+        self.reader.set_up_storage_reader(self.metadata, is_coordinator=True)
+        self.shapes = {
+            name.removesuffix(".weight"): tuple(entry.size)
+            for name, entry in self.metadata.state_dict_metadata.items()
+            if name.endswith(".weight") and not is_vocab_padding(name.removesuffix(".weight"))
+        }
+        for name in self.shapes:
+            if self.metadata.state_dict_metadata[f"{name}.weight"].properties.dtype != torch.float32:
+                raise AdapterSourceError(f"{name}: expected FP32 DCP weight")
+        self.files = {name: scratch / str(i) for i, name in enumerate(self.shapes)}
+
+    def read(self, key: str, expert: int) -> torch.Tensor:
+        path, shape = self.files[key], self.shapes[key]
+        exists = path.exists()
+        tensor = torch.from_file(str(path), shared=True, size=math.prod(shape), dtype=torch.bfloat16).view(shape)
+        if not exists:
+            planner = dcp.DefaultLoadPlanner()
+            planner.set_up_planner({f"{key}.weight": tensor}, self.metadata, is_coordinator=True)
+            self.reader.read_data(planner.create_local_plan(), planner).wait()
+        return tensor[expert] if len(shape) == 3 else tensor

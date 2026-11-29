@@ -1,13 +1,19 @@
 """PEFT, sampler and external (official Tinker) exports, written from whole HF-keyed tensors on one process."""
 
 import json
+import math
+import os
+import struct
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import safetensors.torch
 import torch
 
+from miles.backends.training_utils.checkpoint.adapter.commit import _fsync
 from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
     SAMPLER_EXPERT_NAMES_BY_HF,
     fuse_lora_b,
@@ -15,6 +21,7 @@ from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
     map_hf_keys_to_peft_export_keys,
     map_hf_keys_to_peft_keys,
     map_hf_keys_to_tinker_keys,
+    shared_export_modules,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     AdapterParametrization,
@@ -22,8 +29,11 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import (
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization_conversion import (
     apply_parametrization_conversion,
+    is_shared_expert_side,
     plan_parametrization_conversion,
 )
+from miles.backends.training_utils.checkpoint.adapter.readers import ExportFactor
+from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
 from miles.utils.lora.hf_lora_targets import HfLoraTargets
 from miles.utils.lora.utils import get_adapter_target_modules, save_adapter_to_disk
 
@@ -55,20 +65,13 @@ def _expand_shared_lora_a(
     expanded = dict(weights)
     for group in parametrization.shared_lora_a_groups:
         shared_a = expanded.pop(f"{group[0]}.lora_A")
-        parent = group[0].rpartition(".")[0]
-        unfused = list(group)
-        for fused_leaf, leaves in fused_leaves(parent, targets).items():
-            members = [f"{parent}.{leaf}" for leaf in leaves]
-            if all(m in unfused for m in members):
-                fused = f"{parent}.{fused_leaf}"
-                expanded[f"{fused}.lora_A"] = shared_a.clone()
-                expanded[f"{fused}.lora_B"] = fuse_lora_b(
-                    fused, [expanded.pop(f"{m}.lora_B") for m in members], targets
-                )
-                unfused = [m for m in unfused if m not in members]
-        for member in unfused:
+        for module, members in shared_export_modules(group, targets):
             # safetensors refuses tensors that share storage
-            expanded[f"{member}.lora_A"] = shared_a.clone()
+            expanded[f"{module}.lora_A"] = shared_a.clone()
+            if len(members) > 1:
+                expanded[f"{module}.lora_B"] = fuse_lora_b(
+                    module, [expanded.pop(f"{m}.lora_B") for m in members], targets
+                )
     return expanded
 
 
@@ -137,6 +140,106 @@ def write_peft_adapter(
         else:
             tensors[map_hf_keys_to_peft_export_keys(key)] = value
     save_adapter_to_disk(directory, _adapter_config(parametrization, tensors, lora_dropout), tensors)
+
+
+def portable_factors(
+    factors: dict[str, ExportFactor], run: AdapterParametrization, targets: HfLoraTargets, hf_config: dict
+) -> dict[str, ExportFactor]:
+    """Plan PEFT names and dimensions. Shared expert factors reference their singleton slice."""
+    if not has_plain_peft_form(run, targets):
+        raise AdapterSourceError("independently adapted components of a fused module have no plain-PEFT form")
+    packed = _packed_experts(factors)
+    text_config = hf_config.get("text_config") or hf_config
+    count = next(
+        (text_config[k] for k in ("num_experts", "num_local_experts", "n_routed_experts") if text_config.get(k)), None
+    )
+    modules = {key.rsplit(".", 1)[0] for key in factors}
+    if not modules or run.lora_alpha is None or not math.isfinite(run.lora_alpha):
+        raise AdapterSourceError("expected LoRA factors with finite alpha")
+    plan = {}
+    for module in sorted(modules):
+        a, b = (factors.get(f"{module}.lora_{side}") for side in "AB")
+        if not a or not b or len(a.shape) not in (2, 3) or len(a.shape) != len(b.shape):
+            raise AdapterSourceError(f"{module}: expected paired 2D factors or expert stacks")
+        if min(*a.shape, *b.shape) < 1 or (a.shape[-2], b.shape[-1]) != (run.lora_rank, run.lora_rank):
+            raise AdapterSourceError(f"{module}: invalid factor dimensions for rank {run.lora_rank}")
+        stacked = len(a.shape) == 3
+        if ".experts." in module and not stacked and not module.split(".experts.", 1)[1].split(".", 1)[0].isdecimal():
+            raise AdapterSourceError(f"{module}: compact experts require 3D factors")
+        experts = (count or max(a.shape[0], b.shape[0])) if stacked else 1
+        for side, factor in (("A", a), ("B", b)):
+            key = f"{module}.lora_{side}"
+            shared = run.experts_shared_outer_loras and (
+                is_shared_expert_side(key) or key.endswith(".experts.gate_up_proj.lora_A")
+            )
+            if stacked and (".experts." not in key or factor.shape[0] != (1 if shared else experts)):
+                raise AdapterSourceError(f"{key}: wrong expert extent {factor.shape[0]}")
+            if stacked and not _stays_stacked(key, packed, targets):
+                for e in range(experts):
+                    plan[map_hf_keys_to_peft_export_keys(key, e)] = ExportFactor(
+                        factor.shape[-2:], partial(_fixed_slice, factor, 0 if shared else e)
+                    )
+            else:
+                if stacked and shared:
+                    factor = ExportFactor((experts, *factor.shape[-2:]), partial(_fixed_slice, factor, 0))
+                plan[map_hf_keys_to_peft_export_keys(key)] = factor
+    return plan
+
+
+def _fixed_slice(factor, expert, _unused):
+    return factor.read(expert)
+
+
+def write_streaming_peft_adapter(
+    directory: Path,
+    plan: dict[str, ExportFactor],
+    run: AdapterParametrization,
+    *,
+    lora_dropout: float,
+    base_model_name_or_path: str | None = None,
+    revision: str | None = None,
+) -> None:
+    """Write the sorted BF16 safetensors layout in two passes and atomically publish both files."""
+    if directory.exists():
+        raise FileExistsError(directory)
+    entries = {}
+    end = 0
+    for name in sorted(plan):
+        shape = plan[name].shape
+        start, end = end, end + 2 * math.prod(shape)
+        entries[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}
+    header = json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode()
+    header += b" " * (-len(header) % 8)
+    config = _adapter_config(run, plan, lora_dropout)
+    if base_model_name_or_path is not None:
+        config["base_model_name_or_path"] = base_model_name_or_path
+    if revision is not None:
+        config["revision"] = revision
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory.parent, prefix=f".{directory.name}-") as tmp:
+        stage = Path(tmp) / "adapter"
+        stage.mkdir()
+        weights = stage / "adapter_model.safetensors"
+        with weights.open("wb") as out:
+            out.write(struct.pack("<Q", len(header)))
+            out.write(header)
+            for name in entries:
+                factor = plan[name]
+                for e in range(factor.shape[0] if len(factor.shape) == 3 else 1):
+                    value = factor.read(e).to(torch.bfloat16).contiguous()
+                    if tuple(value.shape) != factor.shape[-2:]:
+                        raise AdapterSourceError(f"{name}: factor shape changed during export")
+                    out.write(memoryview(value.view(torch.uint8).numpy()))
+            out.flush()
+            os.fsync(out.fileno())
+        with safetensors.safe_open(weights, framework="pt") as handle:
+            if set(handle.keys()) != plan.keys():
+                raise AdapterSourceError("incomplete PEFT export")
+        (stage / "adapter_config.json").write_text(json.dumps(config, indent=2))
+        _fsync(stage / "adapter_config.json")
+        _fsync(stage)
+        stage.rename(directory)
+        _fsync(directory.parent)
 
 
 def write_sampler_adapter(
