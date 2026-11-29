@@ -24,8 +24,25 @@ class GroupLevelSubmission:
     def on_submit(self, groups: list[list[Sample]]) -> None:
         pass
 
-    async def wait_for_progress(self, pendings: set[asyncio.Task]) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
-        return await asyncio.wait(pendings, return_when=asyncio.FIRST_COMPLETED)
+    async def wait_for_progress(
+        self,
+        pendings: set[asyncio.Task],
+        wakeup: asyncio.Event | None = None,
+        timeout: float | None = None,
+    ) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
+        waiters: set[asyncio.Task] = set()
+        if wakeup is not None:
+            waiters.add(asyncio.create_task(wakeup.wait()))
+        if not (pendings | waiters):
+            return set(), set()
+        try:
+            done, pending = await asyncio.wait(
+                pendings | waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+        return done - waiters, pending - waiters
 
 
 class SampleBackfillSubmission:
@@ -53,13 +70,23 @@ class SampleBackfillSubmission:
     def on_submit(self, groups: list[list[Sample]]) -> None:
         self.samples_in_flight += sum(len(group) for group in groups)
 
-    async def wait_for_progress(self, pendings: set[asyncio.Task]) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
-        waiter = asyncio.create_task(self._sample_done.wait())
+    async def wait_for_progress(
+        self,
+        pendings: set[asyncio.Task],
+        wakeup: asyncio.Event | None = None,
+        timeout: float | None = None,
+    ) -> tuple[set[asyncio.Task], set[asyncio.Task]]:
+        waiters = {asyncio.create_task(self._sample_done.wait())}
+        if wakeup is not None:
+            waiters.add(asyncio.create_task(wakeup.wait()))
         try:
-            done, pending = await asyncio.wait(pendings | {waiter}, return_when=asyncio.FIRST_COMPLETED)
+            done, pending = await asyncio.wait(
+                pendings | waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
-            waiter.cancel()
-        return done - {waiter}, pending - {waiter}
+            for waiter in waiters:
+                waiter.cancel()
+        return done - waiters, pending - waiters
 
 
 def make_submission_scheduler(args: Namespace, *, default: str) -> GroupLevelSubmission | SampleBackfillSubmission:
