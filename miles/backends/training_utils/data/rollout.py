@@ -622,14 +622,13 @@ def get_data_iterator(
         # calculate the number of mirobatches for each step
         samples = rollout_data["total_lengths"]
         assert len(samples) == num_local_samples
-        num_microbatches = []
-        # a fixed-shape trainer cannot run a microbatch above the cap, which the balanced partition ignores
-        num_microbatches_for = (
-            get_minimum_num_micro_batch_size if current_platform.dynamic_shapes else _num_microbatches_within_cap
-        )
-        for i in range(num_steps_per_rollout):
-            start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            num_microbatches.append(num_microbatches_for(samples[start:end], args.max_tokens_per_gpu * cp_size))
+        num_microbatches = [
+            _num_microbatches_within_cap(
+                samples[i * num_local_gbs : (i + 1) * num_local_gbs],
+                args.max_tokens_per_gpu * cp_size,
+            )
+            for i in range(num_steps_per_rollout)
+        ]
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)

@@ -233,8 +233,11 @@ class DSAMultiLatentAttention(Attention):
             inference_context=inference_context,
         )
 
-        def fused_select_topk(index_q, index_k, w, starts, ends, block_size=8192):
+        def fused_select_topk(index_q, index_k, w, starts, ends, block_size=None):
             seq_len = index_q.shape[0]
+            if block_size is None:
+                # A 4096-row block bounds temporary fp32 logits to 4 GiB at 256K keys.
+                block_size = 4096 if index_k.shape[0] > 131072 else 8192
             # replay records one topk tensor per layer-forward; don't split it
             if indexer_replay_manager.enabled:
                 block_size = seq_len

@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
-from miles.backends.megatron_utils.lora.native.modules import expert_slots
+from miles.backends.megatron_utils.lora.native.modules import expert_slots, moe
 from miles.backends.megatron_utils.lora.native.modules.expert_slots import NativeMultiLoRAExpertAdapter
 from miles.backends.megatron_utils.lora.native.modules.moe import LoRAGroupedFC1, LoRAGroupedFC2
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
@@ -167,3 +167,41 @@ def test_single_slot_identity_matches_explicit_routing_all_gradients(monkeypatch
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ep_rank", [0, 3])
+@pytest.mark.parametrize("is_ep", [False, True])
+@pytest.mark.parametrize("shared_outer", [False, True])
+def test_ep_shared_outer_marks_non_zero_ep_ranks_shared(monkeypatch, ep_rank, is_ep, shared_outer):
+    """Only EP rank 0 counts replicated shared-outer factors in Megatron's global grad norm."""
+    if is_ep:
+        monkeypatch.setattr(moe, "_ep_rank", lambda: ep_rank)
+    else:
+        monkeypatch.setattr(moe, "_ep_rank", lambda: pytest.fail("_ep_rank called when is_ep=False"))
+
+    context = _context()
+    context = replace(context, lora=replace(context.lora, experts_shared_outer_loras=shared_outer))
+    common = dict(
+        hf_prefix="model.layers.0.mlp.experts.",
+        reference=torch.empty(()),
+        context=context,
+        num_local_experts=2,
+        moe_intermediate=5,
+        width=6,
+        is_ep=is_ep,
+    )
+    fc1 = LoRAGroupedFC1(hf_leaves=("gate_proj", "up_proj"), **common)
+    fc2 = LoRAGroupedFC2(hf_leaf="down_proj", **common)
+
+    for param in (fc1.w1_A, fc1.w3_A, fc2.w2_B):
+        if is_ep and shared_outer:
+            assert param.allreduce is False
+            assert param._lora_grad_sum_group == "ep"
+            assert param.shared is (ep_rank != 0)
+        else:
+            assert not getattr(param, "shared", False)
+            assert getattr(param, "allreduce", True) is (not is_ep)
+
+    for param in (fc1.w1_B, fc1.w3_B, fc2.w2_A):
+        assert not getattr(param, "shared", False)
+        assert getattr(param, "allreduce", True) is (not is_ep)
