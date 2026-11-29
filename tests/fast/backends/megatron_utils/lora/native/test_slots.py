@@ -194,8 +194,8 @@ def test_one_routed_slot_equals_single_lora(build, slot, rank):
     ):
         within = slot_param.grad[:rank] if name.endswith("_A") else slot_param.grad[:, :rank]
         check(within, single_param.grad)
-    for other in set(range(NUM_SLOTS)) - {slot}:
-        assert all(torch.count_nonzero(p.grad) == 0 for p in multi.adapter.adapters[other].parameters())
+    for other in set(range(NUM_SLOTS)) - {slot}:  # skipped: no tokens, no gradient
+        assert all(p.grad is None for p in multi.adapter.adapters[other].parameters())
 
 
 @pytest.mark.parametrize("build", ADAPTER_BUILDS.values(), ids=ADAPTER_BUILDS)
@@ -219,6 +219,124 @@ def test_mixed_slots_equal_each_slot_alone(build):
     for slot, part in enumerate(x.detach().split(counts)):
         expected, _ = singles[slot].host(part)
         torch.testing.assert_close(out.split(counts)[slot], expected)
+
+
+def _every_slot_delta(adapter, x, base_module):
+    """The delta as computed before idle slots were skipped: every slot runs, on zero rows if it has no tokens."""
+    rows = linear_module._as_token_rows(adapter.adapters[0].prepare_input(x, base_module))
+    counts = adapter._local_token_counts(len(rows))
+    down = torch.cat(
+        [slot.project_down(part) for slot, part in zip(adapter.adapters, rows.split(counts), strict=True)]
+    )
+    down = adapter.adapters[0].reduce_down(down)
+    down_counts = adapter._local_token_counts(len(down))
+    return torch.cat(
+        [slot.project_up(part) for slot, part in zip(adapter.adapters, down.split(down_counts), strict=True)]
+    )
+
+
+def _every_slot_add(adapter, out, delta):
+    rows = linear_module._as_token_rows(out)
+    counts = adapter._local_token_counts(len(rows))
+    scales = [
+        alpha / rank for alpha, rank in zip(adapter.lora_alphas_by_slot, adapter.lora_ranks_by_slot, strict=True)
+    ]
+    return torch.cat(
+        [
+            torch.add(o, d, alpha=scale)
+            for o, d, scale in zip(rows.split(counts), delta.split(counts), scales, strict=True)
+        ]
+    ).view(out.shape)
+
+
+def _two_copies(build, num_slots, *, tp_size=1, tp_rank=0):
+    """Two multi-LoRA adapters with the same claimed slots and the same random, nonzero weights."""
+    context = _context(rank=MAX_RANK, num_slots=num_slots, tp_size=tp_size, tp_rank=tp_rank)
+    base_weight = _base_weight(torch.float64)
+    copies = [build_adapter(lambda: build(_Host(base_weight), context), context) for _ in range(2)]
+    generator = torch.Generator().manual_seed(3)
+    for slot in range(num_slots):
+        rank, alpha = (MAX_RANK, 2)[slot % 2], 1.0 + slot  # a distinct scale per slot
+        weights = [
+            torch.randn(p.shape, generator=generator, dtype=torch.float64)
+            for p in copies[0].adapters[slot].parameters()
+        ]
+        for adapter in copies:
+            adapter.to(torch.float64)
+            adapter.init_slot(slot, rank, alpha)
+            with torch.no_grad():
+                for param, weight in zip(adapter.adapters[slot].parameters(), weights, strict=True):
+                    param.copy_(weight)
+            adapter.init_slot(slot, rank, alpha)  # zero the padding past the rank again
+    return copies, base_weight
+
+
+def _record_slot_calls(adapter):
+    calls = []
+    for slot, slot_adapter in enumerate(adapter.adapters):
+        project_down = slot_adapter.project_down
+        slot_adapter.project_down = lambda rows, slot=slot, f=project_down: calls.append((slot, len(rows))) or f(rows)
+    return calls
+
+
+def _assert_same_routed_grads_and_none_elsewhere(skipping, every, routed):
+    for slot, (skip_slot, every_slot) in enumerate(zip(skipping.adapters, every.adapters, strict=True)):
+        for skip_param, every_param in zip(skip_slot.parameters(), every_slot.parameters(), strict=True):
+            if slot in routed:
+                _assert_bitwise(skip_param.grad, every_param.grad)
+            else:
+                assert skip_param.grad is None
+
+
+@pytest.mark.parametrize("build", ADAPTER_BUILDS.values(), ids=ADAPTER_BUILDS)
+@pytest.mark.parametrize("counts", [(0, 5, 0, 3, 0), (2, 3, 1, 4, 1)], ids=lambda c: "-".join(map(str, c)))
+def test_only_slots_with_tokens_run_and_nothing_else_changes(build, counts):
+    (skipping, every), base_weight = _two_copies(build, len(counts))
+    skipping.token_counts_by_slot = every.token_counts_by_slot = counts
+    host = _Host(base_weight)
+    x_skip, x_every = _tokens(sum(counts), dtype=torch.float64), _tokens(sum(counts), dtype=torch.float64)
+    calls = _record_slot_calls(skipping)
+
+    out_skip = skipping.add_delta(x_skip @ base_weight.t(), skipping(x_skip, host))
+    out_every = _every_slot_add(every, x_every @ base_weight.t(), _every_slot_delta(every, x_every, host))
+    (out_skip.square().sum() + out_skip.sum()).backward()
+    (out_every.square().sum() + out_every.sum()).backward()
+
+    routed = [slot for slot, count in enumerate(counts) if count]
+    assert [slot for slot, _ in calls] == routed
+    _assert_bitwise(out_skip, out_every)
+    _assert_bitwise(x_skip.grad, x_every.grad)
+    _assert_same_routed_grads_and_none_elsewhere(skipping, every, routed)
+
+
+def test_tp_ranks_run_the_same_slots_even_without_rows_in_their_shard():
+    """Sequence-parallel rank 0 of 2 holds tokens 0..3, all of slot 1; slot 2's tokens are on rank 1, yet both ranks
+    run slots 1 and 2, because the choice reads the global counts."""
+    counts = (0, 4, 4, 0)
+    (skipping, every), _ = _two_copies(_replicated, len(counts), tp_size=2, tp_rank=0)
+    skipping.token_counts_by_slot = every.token_counts_by_slot = counts
+    calls = _record_slot_calls(skipping)
+    shard_skip, shard_every = _tokens(4, dtype=torch.float64), _tokens(4, dtype=torch.float64)
+    out = torch.zeros(4, 1, OUT, dtype=torch.float64)
+
+    summed = skipping.add_delta(out, skipping(shard_skip, nn.Linear(1, 1)))
+    expected = _every_slot_add(every, out, _every_slot_delta(every, shard_every, nn.Linear(1, 1)))
+    summed.square().sum().backward()
+    expected.square().sum().backward()
+
+    assert calls == [(1, 4), (2, 0)]
+    _assert_bitwise(summed, expected)
+    _assert_bitwise(shard_skip.grad, shard_every.grad)
+    _assert_same_routed_grads_and_none_elsewhere(skipping, every, routed=[1, 2])
+
+
+def test_a_pass_with_no_tokens_returns_an_empty_delta():
+    multi = _attached(_column, _context(rank=MAX_RANK, num_slots=NUM_SLOTS), _base_weight())
+    multi.adapter.token_counts_by_slot = (0, 0, 0)
+
+    out, _ = multi.host(_tokens(0))
+
+    assert out.shape == (0, 1, OUT)
 
 
 def test_a_slot_claimed_below_max_rank_keeps_its_padding_out_of_training():
