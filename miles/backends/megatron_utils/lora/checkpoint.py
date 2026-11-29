@@ -98,7 +98,7 @@ class LayerWiseSlotMembers:
     def get_local_shard_specs(self, slot: int):
         return self._holds(slot)[1]
 
-    def export_adapter_state(self, slot: int) -> AdapterState:
+    def export_adapter_state(self, slot: int, *, include_optimizer: bool = True) -> AdapterState:
         owned, specs = self._holds(slot)
         holds = frozenset(owned)
         params = self._slots.slot_parameters(slot)
@@ -123,12 +123,15 @@ class LayerWiseSlotMembers:
             ), "a bf16 adapter parameter is not its master"
         steps = {group.get("step", 0) for _, _, group in owned.values()}
         assert len(steps) <= 1, f"a slot's param groups disagree on the Adam step: {steps}"
+        step = steps.pop() if steps else None
+        if not include_optimizer:
+            return AdapterState(specs, weights, [], [], step=step, has_optimizer_state=False)
         return AdapterState(
             specs,
             weights,
             pieces(lambda master, adam, group: _moment(adam, master, "exp_avg")),
             pieces(lambda master, adam, group: _moment(adam, master, "exp_avg_sq")),
-            step=steps.pop() if steps else None,
+            step=step,
         )
 
     def import_adapter_state(self, slot: int, state: AdapterState) -> None:
@@ -227,7 +230,7 @@ class DistributedOptimizerMembers:
         assert len(steps) <= 1, f"the DistributedOptimizers disagree on the Adam step: {steps}"
         return whole, steps.pop() if steps else None
 
-    def export_adapter_state(self, slot: int) -> AdapterState:
+    def export_adapter_state(self, slot: int, *, include_optimizer: bool = True) -> AdapterState:
         whole, step = self._whole_state()
         holds = self._holds()
         params = self._slots.slot_parameters(0)
@@ -252,7 +255,7 @@ class DistributedOptimizerMembers:
             assert torch.allclose(
                 weight.to(bf16), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
             ), "a bf16 adapter parameter is not its master"
-        if not self._save_moments:
+        if not (self._save_moments and include_optimizer):
             return AdapterState(specs, weights, [], [], step=step, has_optimizer_state=False)
         return AdapterState(specs, weights, pieces("exp_avg"), pieces("exp_avg_sq"), step=step)
 

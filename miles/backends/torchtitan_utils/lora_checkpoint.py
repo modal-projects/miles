@@ -194,7 +194,7 @@ class TorchtitanOptimizerMembers:
             state_of |= {id(p): optimizer.state[p] for group in optimizer.param_groups for p in group["params"]}
         return [state_of[id(p)] for p in self._slots.parameters.values()]
 
-    def export_adapter_state(self, slot: int) -> AdapterState:
+    def export_adapter_state(self, slot: int, *, include_optimizer: bool = True) -> AdapterState:
         states = self.adam_states()
         steps = {int(state["step"]) for state in states}
         assert len(steps) == 1, f"the adapter parameters disagree on the AdamW step: {steps}"
@@ -207,7 +207,7 @@ class TorchtitanOptimizerMembers:
             ]
 
         weights = pieces(self._slots.slot_parameters(slot))
-        if not self._save_moments:
+        if not (self._save_moments and include_optimizer):
             return AdapterState(specs, weights, [], [], step=steps.pop(), has_optimizer_state=False)
         return AdapterState(
             specs,

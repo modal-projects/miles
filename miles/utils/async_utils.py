@@ -198,6 +198,59 @@ class CancellableTasks:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._pending.difference_update(tasks)
 
+    async def gather_all_or_fail_fast(
+        self,
+        awaitables: Iterable[Awaitable[_T]],
+        *,
+        timeout: float | None,
+        is_agreed_error: Callable[[BaseException], bool],
+    ) -> tuple[list[_T], BaseException | None, bool]:
+        """Run all awaitables concurrently, failing fast on non-agreed errors or disagreement.
+
+        Returns ``(results, None, False)`` when all succeed, ``([], error, True)`` when
+        every awaitable finishes with an agreed error, or ``([], error, False)`` when
+        any awaitable raises a non-agreed error or disagrees with a sibling.
+        """
+        tasks: list[asyncio.Future[_T]] = []
+        try:
+            for awaitable in awaitables:
+                tasks.append(asyncio.ensure_future(awaitable))
+            self._pending.update(tasks)
+            if not tasks:
+                return [], None, False
+
+            pending: set[asyncio.Future[_T]] = set(tasks)
+            saw_success = False
+            first_agreed_error: BaseException | None = None
+
+            async with asyncio.timeout(timeout):
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        exc = task.exception()
+                        if exc is None:
+                            saw_success = True
+                            if first_agreed_error is not None:
+                                return [], first_agreed_error, False
+                        elif not isinstance(exc, Exception):
+                            raise exc
+                        elif is_agreed_error(exc):
+                            if first_agreed_error is None:
+                                first_agreed_error = exc
+                            if saw_success:
+                                return [], first_agreed_error, False
+                        else:
+                            return [], exc, False
+
+            if first_agreed_error is not None:
+                return [], tasks[0].exception() or first_agreed_error, True
+            return [task.result() for task in tasks], None, False
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._pending.difference_update(tasks)
+
 
 async def maybe_await(value: Awaitable[_T] | _T) -> _T:
     return await value if inspect.isawaitable(value) else value
