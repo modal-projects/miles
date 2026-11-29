@@ -1,6 +1,7 @@
 """Translate gateway datums to trainer batches and sampling requests to SGLang."""
 
 import asyncio
+from collections.abc import Collection
 from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
@@ -18,6 +19,7 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     format_sglang_lora_name,
     lock_checkpoint_root,
     resolve_adapter_dir,
+    retire_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
@@ -26,6 +28,7 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import (
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.types import OwnershipError, UserInputError
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME
+from miles.tinker.in_place_adapters import InPlaceAdapters
 from miles.utils import object_store
 from miles.utils.http_utils import post
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE, HfLoraTargets
@@ -65,13 +68,24 @@ def _build_train_data(slot_datums: list) -> dict:
     return train_data
 
 
-def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
+def commit_adapter(
+    root: str,
+    name: str,
+    written: UncommittedAdapterDir,
+    overwrite: bool,
+    retire: bool = True,
+    keep: Collection[str] = (),
+) -> None:
     """The gateway is the committer of every adapter dir under its checkpoint root."""
-    commit_adapter_dir(Path(root), name, written, overwrite=overwrite)
+    commit_adapter_dir(Path(root), name, written, overwrite=overwrite, retire=retire, keep=keep)
 
 
 def delete_retired_adapters(root: str) -> None:
     delete_retired_adapter_dirs(Path(root))
+
+
+def retire_adapter(root: str, dir_name: str) -> None:
+    retire_adapter_dir(Path(root), dir_name)
 
 
 def take_checkpoint_root(checkpoint_root: str) -> TextIO:
@@ -167,11 +181,19 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(
+        self,
+        trainer,
+        router_url: str,
+        lora_layout: HfLoraTargets,
+        dp_size: int = 1,
+        in_place: InPlaceAdapters | None = None,
+    ) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+        self.in_place = in_place
 
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)
@@ -276,21 +298,39 @@ class MilesBackend:
 
     commit_adapter = staticmethod(commit_adapter)
     delete_retired_adapters = staticmethod(delete_retired_adapters)
+    retire_adapter = staticmethod(retire_adapter)
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)
 
     # -------- sampling --------
 
+    async def publish_sampler(self, path: str) -> dict | None:
+        if self.in_place is not None:
+            return await self.in_place.update(path)
+        return None
+
+    async def withdraw_sampler(self, path: str) -> dict | None:
+        if self.in_place is not None:
+            return await self.in_place.remove(path)
+        return None
+
     async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
         request = self._generate_request(payload, lora_name, lora_path)
+        headers = self._sample_headers(lora_name)
+        num_samples = payload["num_samples"]
         try:
-            responses = await asyncio.gather(
-                *[
-                    post(f"{self.router_url}/generate", _with_sample_seed(request, index))
-                    for index in range(payload["num_samples"])
-                ]
-            )
+            if num_samples > 1 and payload["sampling_params"]["seed"] is None:
+                batched = {**request, "sampling_params": {**request["sampling_params"], "n": num_samples}}
+                raw = await post(f"{self.router_url}/generate", batched, headers=headers)
+                responses = raw if isinstance(raw, list) else [raw]
+            else:
+                responses = await asyncio.gather(
+                    *[
+                        post(f"{self.router_url}/generate", _with_sample_seed(request, index), headers=headers)
+                        for index in range(num_samples)
+                    ]
+                )
         except httpx.HTTPStatusError as error:
             if 400 <= error.response.status_code < 500 and error.response.status_code not in (408, 429):
                 raise UserInputError(error.response.text) from error
@@ -307,6 +347,10 @@ class MilesBackend:
         if payload["topk_prompt_logprobs"]:
             result["topk_prompt_logprobs"] = _topk_prompt_logprobs(responses[0], payload["topk_prompt_logprobs"])
         return result
+
+    def _sample_headers(self, lora_name: str | None) -> dict[str, str] | None:
+        # Soft adapter affinity: keeps a tenant sticky to warm engines across updates and separates shared system prompts.
+        return {"X-SMG-Routing-Key": lora_name} if lora_name is not None else None
 
     def _generate_request(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
         # every SDK SamplingParams field, which core has already validated
@@ -372,13 +416,21 @@ def _topk_prompt_logprobs(response: dict, k: int) -> dict:
 
 
 def _to_sequence(response: dict) -> dict:
-    output_token_logprobs = response["meta_info"]["output_token_logprobs"]
-    finish = response["meta_info"]["finish_reason"]["type"]
+    meta = response["meta_info"]
+    output_token_logprobs = meta["output_token_logprobs"]
+    finish = meta["finish_reason"]["type"]
     if finish == "abort":
         # a truncated sequence must fail the request, not pass as a completed sample
         return {"error": "the engine aborted this sample; resubmit the request"}
-    return {
+    sequence = {
         "tokens": [entry[1] for entry in output_token_logprobs],
         "logprobs": [entry[0] for entry in output_token_logprobs],
         "stop_reason": "length" if finish == "length" else "stop",
     }
+    if (weight_version := meta.get("weight_version")) is not None:
+        sequence["weight_version"] = weight_version
+    if (weight_versions := meta.get("weight_versions")) is not None:
+        sequence["weight_versions"] = weight_versions
+    if (prefill_weight_versions := meta.get("prefill_weight_versions")) is not None:
+        sequence["prefill_weight_versions"] = prefill_weight_versions
+    return sequence
