@@ -533,7 +533,10 @@ def _rollout_client() -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
     if (client := _http_clients.get(loop)) is None:
         client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(
+                max_connections=_client_concurrency,
+                max_keepalive_connections=_client_concurrency,
+            ),
             timeout=httpx.Timeout(None),
         )
         _http_clients[loop] = client

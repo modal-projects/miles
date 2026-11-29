@@ -24,7 +24,7 @@ from tinker.proto.response_conv import deserialize_sample_response
 
 
 async def test_sampling_preserves_engine_client_error_details(monkeypatch):
-    async def rejected(*args):
+    async def rejected(*args, **kwargs):
         response = httpx.Response(
             400, text="prompt is too long", request=httpx.Request("POST", "http://router/generate")
         )
@@ -276,3 +276,56 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+def test_to_sequence_preserves_per_token_weight_versions():
+    from miles.tinker.runtime import _to_sequence
+
+    response = {
+        "meta_info": {
+            "output_token_logprobs": [(-0.1, 11), (-0.2, 12), (-0.3, 13)],
+            "finish_reason": {"type": "stop"},
+            "weight_version": "5",
+            "weight_versions": [{"version": "4", "start": 0, "end": 1}, {"version": "5", "start": 1, "end": 3}],
+            "prefill_weight_versions": [{"version": "4", "start": 0, "end": 8}],
+        }
+    }
+    seq = _to_sequence(response)
+    assert seq["tokens"] == [11, 12, 13]
+    assert seq["weight_version"] == "5"
+    assert seq["weight_versions"] == [{"version": "4", "start": 0, "end": 1}, {"version": "5", "start": 1, "end": 3}]
+    assert seq["prefill_weight_versions"] == [{"version": "4", "start": 0, "end": 8}]
+
+
+async def test_sample_batches_unseeded_num_samples_and_sends_adapter_routing_key(monkeypatch):
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        n = payload["sampling_params"].get("n", 1)
+        one = {"meta_info": {"output_token_logprobs": [(-0.2, 7)], "finish_reason": {"type": "stop"}}}
+        return [one] * n if n > 1 else one
+
+    monkeypatch.setattr("miles.tinker.runtime.post", fake_post)
+    backend = MilesBackend(trainer=None, router_url="http://router", lora_layout=None)
+    base_payload = {
+        "prompt_tokens": [1, 2],
+        "num_samples": 4,
+        "prompt_logprobs": False,
+        "topk_prompt_logprobs": 0,
+        "sampling_params": {"max_tokens": 8, "temperature": 1.0, "top_p": 1.0, "top_k": -1, "seed": None, "stop": None},
+    }
+
+    res = await backend.sample(base_payload, lora_name="m1/sampler_weights/latest")
+    assert len(calls) == 1
+    assert calls[0][1]["sampling_params"]["n"] == 4
+    assert calls[0][2] == {"X-SMG-Routing-Key": "m1/sampler_weights/latest"}
+    assert len(res["sequences"]) == 4
+
+    calls.clear()
+    seeded = {**base_payload, "num_samples": 2, "sampling_params": {**base_payload["sampling_params"], "seed": 42}}
+    res = await backend.sample(seeded, lora_name="m1/sampler_weights/latest")
+    assert len(calls) == 2
+    assert [c[1]["sampling_params"]["sampling_seed"] for c in calls] == [42, 43]
+    assert all("n" not in c[1]["sampling_params"] for c in calls)
+    assert len(res["sequences"]) == 2
