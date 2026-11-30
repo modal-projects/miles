@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import safetensors.torch
 import torch
 
-from miles.backends.training_utils.checkpoint.adapter.commit import _fsync
+from miles.backends.training_utils.checkpoint.adapter.commit import _fsync, _rename_noreplace
 from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
     SAMPLER_EXPERT_NAMES_BY_HF,
     fuse_lora_b,
@@ -200,7 +200,7 @@ def write_streaming_peft_adapter(
     revision: str | None = None,
 ) -> None:
     """Write the sorted BF16 safetensors layout in two passes and atomically publish both files."""
-    if directory.exists():
+    if os.path.lexists(directory):
         raise FileExistsError(directory)
     entries = {}
     end = 0
@@ -238,7 +238,7 @@ def write_streaming_peft_adapter(
         (stage / "adapter_config.json").write_text(json.dumps(config, indent=2))
         _fsync(stage / "adapter_config.json")
         _fsync(stage)
-        stage.rename(directory)
+        _rename_noreplace(stage, directory)
         _fsync(directory.parent)
 
 

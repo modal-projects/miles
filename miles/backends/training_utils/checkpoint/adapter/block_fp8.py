@@ -43,12 +43,20 @@ def quantize_block_fp8(x, block, *, pow2):
     if pow2:
         mantissa, exponent = torch.frexp(scales)
         scales = torch.ldexp(torch.ones_like(scales), exponent - (mantissa == 0.5).int())
-    codes = (x / _expand(scales, x.shape, block)).clamp(-_MAX, _MAX).to(_FP8)
+    expanded = _expand(scales, x.shape, block)
+    codes = (x / expanded).clamp(-_MAX, _MAX).to(_FP8)
+    if not (torch.isfinite(scales).all() and torch.isfinite(codes.float() * expanded).all()):
+        raise ValueError("nonfinite FP8 output")
     return codes, scales
 
 
 class BlockFP8Codec(TileCodec):
     recipes = RECIPES
+
+    def codec_identity(self):
+        if type(self) is not BlockFP8Codec:
+            return None
+        return {"version": 1}
 
     def plan_group(self, key, headers, config, recipe):
         info = headers.get(key)
@@ -86,6 +94,8 @@ class BlockFP8Codec(TileCodec):
         if not (torch.isfinite(scales) & (scales > 0)).all():
             raise ValueError(f"{region.key}: expected positive finite FP8 scales")
         x = codes.float() * _expand(scales, codes.shape, group.block)
+        if not torch.isfinite(x).all():
+            raise ValueError(f"{region.key}: nonfinite decoded FP8 weight")
         if group.pow2:
             codes, scales = quantize_block_fp8(x.bfloat16().float(), group.block, pow2=True)
             x = codes.float() * _expand(scales, codes.shape, group.block)
@@ -105,6 +115,11 @@ class BlockFP8Codec(TileCodec):
 
 
 class BF16Codec(TileCodec):
+    def codec_identity(self):
+        if type(self) is not BF16Codec:
+            return None
+        return {"version": 1}
+
     def plan_group(self, key, headers, config, recipe):
         if key in headers and headers[key].dtype == "BF16":
             return TensorGroup({key: headers[key].shape}, (key,))

@@ -118,13 +118,9 @@ def read_parametrization_file(path: Path) -> AdapterParametrization:
     # a newer miles adds a field with a default without bumping the version
     unknown = sorted(fields.keys() - {field.name for field in dataclass_fields(AdapterParametrization)})
     if unknown:
-        raise AdapterSourceError(
-            f"{path} has unknown fields {unknown}: " "load it with the miles version that wrote it"
-        )
+        raise AdapterSourceError(f"{path} has unknown fields {unknown}: load it with the miles version that wrote it")
     required = [field.name for field in dataclass_fields(AdapterParametrization) if field.default is MISSING]
     require_fields(fields, required, path)
     fields["target_modules"] = tuple(fields["target_modules"])
-    fields["shared_lora_a_groups"] = tuple(
-        tuple(group) for group in fields.get("shared_lora_a_groups", ())
-    )
+    fields["shared_lora_a_groups"] = tuple(tuple(group) for group in fields.get("shared_lora_a_groups", ()))
     return AdapterParametrization(**fields)

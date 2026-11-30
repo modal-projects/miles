@@ -52,3 +52,7 @@ class TileCodec(Protocol):
     def group_stats(self, group: TensorGroup, merged_tiles: Iterable[tuple[Region, torch.Tensor]]):
         """Consume the prepass only for codecs that share statistics across tiles or matrices."""
         return None
+
+    def codec_identity(self) -> object | None:
+        """Return a JSON-serializable config/version fingerprint to permit shard reuse across resumes."""
+        return None

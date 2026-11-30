@@ -16,7 +16,13 @@ def main():
     parser.add_argument(
         "--adapter-parametrization", type=Path, help="trusted metadata for a sampler missing its sidecar"
     )
-    parser.add_argument("--base-manifest-sha256", help="expected SHA-256 of the source .weights-manifest.json")
+    parser.add_argument(
+        "--base-manifest-sha256",
+        help=(
+            "expected SHA-256 of the optional base .weights-manifest.json "
+            '(JSON object with "commit" and "files": {relpath: {"size": int, "sha256": hex}})'
+        ),
+    )
     parser.add_argument("--base-revision", help="expected commit of the base snapshot")
     args = parser.parse_args()
     merge_lora_adapter(

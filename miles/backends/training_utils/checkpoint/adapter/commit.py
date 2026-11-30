@@ -4,6 +4,8 @@
 ``.``, so internal entries never collide with them. Only the committer swaps links, recovers and deletes.
 """
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -298,3 +301,25 @@ def _fsync(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Atomically publish ``src`` to ``dst``, refusing to replace an existing target (including an empty directory)."""
+    if sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            renameat2 = libc.renameat2
+        except AttributeError:
+            renameat2 = None
+        if renameat2 is not None:
+            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            renameat2.restype = ctypes.c_int
+            # AT_FDCWD = -100, RENAME_NOREPLACE = 1
+            if renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1) == 0:
+                return
+            err = ctypes.get_errno()
+            if err not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+    src.rename(dst)

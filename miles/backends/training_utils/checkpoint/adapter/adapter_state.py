@@ -299,13 +299,22 @@ class ExportStateReader:
             if self.metadata.state_dict_metadata[f"{name}.weight"].properties.dtype != torch.float32:
                 raise AdapterSourceError(f"{name}: expected FP32 DCP weight")
         self.files = {name: scratch / str(i) for i, name in enumerate(self.shapes)}
+        self._loaded: set[str] = set()
 
     def read(self, key: str, expert: int) -> torch.Tensor:
         path, shape = self.files[key], self.shapes[key]
-        exists = path.exists()
-        tensor = torch.from_file(str(path), shared=True, size=math.prod(shape), dtype=torch.bfloat16).view(shape)
-        if not exists:
-            planner = dcp.DefaultLoadPlanner()
-            planner.set_up_planner({f"{key}.weight": tensor}, self.metadata, is_coordinator=True)
-            self.reader.read_data(planner.create_local_plan(), planner).wait()
+        if key not in self._loaded:
+            path.unlink(missing_ok=True)
+            tensor = torch.from_file(str(path), shared=True, size=math.prod(shape), dtype=torch.bfloat16).view(shape)
+            try:
+                planner = dcp.DefaultLoadPlanner()
+                planner.set_up_planner({f"{key}.weight": tensor}, self.metadata, is_coordinator=True)
+                self.reader.read_data(planner.create_local_plan(), planner).wait()
+            except BaseException:
+                del tensor
+                path.unlink(missing_ok=True)
+                raise
+            self._loaded.add(key)
+        else:
+            tensor = torch.from_file(str(path), shared=True, size=math.prod(shape), dtype=torch.bfloat16).view(shape)
         return tensor[expert] if len(shape) == 3 else tensor

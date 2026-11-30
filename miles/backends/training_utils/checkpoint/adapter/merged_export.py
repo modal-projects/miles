@@ -19,7 +19,7 @@ from safetensors import safe_open
 from miles.backends.training_utils.checkpoint.adapter.adapter_exports import portable_factors
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME
 from miles.backends.training_utils.checkpoint.adapter.block_fp8 import BF16Codec, BlockFP8Codec
-from miles.backends.training_utils.checkpoint.adapter.commit import _fsync
+from miles.backends.training_utils.checkpoint.adapter.commit import _fsync, _rename_noreplace
 from miles.backends.training_utils.checkpoint.adapter.parametrization import PARAMETRIZATION_FILENAME
 from miles.backends.training_utils.checkpoint.adapter.readers import ExportFactor, open_export_factors
 from miles.backends.training_utils.checkpoint.adapter.tile_codec import Region, TensorGroup, TensorInfo, TileCodec
@@ -48,6 +48,8 @@ def _write_json(path, obj):
 
 def _snapshot_headers(base):
     if (base / _INDEX).is_file():
+        if os.path.lexists(base / "model.safetensors"):
+            raise ValueError(f"ambiguous base layout: both {_INDEX} and model.safetensors exist")
         index = json.loads((base / _INDEX).read_text())["weight_map"]
     else:
         with safe_open(base / "model.safetensors", framework="pt") as handle:
@@ -183,7 +185,7 @@ def _merge_group(work, handles, headers, shard, out, multiplier, device):
     def tiles():
         for key, shape in group.shapes.items():
             if key in work.factors:
-                a, b = (f.read(0).to(device=device, dtype=torch.bfloat16).float() for f in work.factors[key])
+                a, b = (f.read(0).to(device=device, dtype=torch.float32) for f in work.factors[key])
             step = max(1, 1024 // group.row_alignment) * group.row_alignment
             for start in range(0, shape[0], step):
                 region = Region(key, start, min(start + step, shape[0]))
@@ -273,16 +275,59 @@ def _adapter_hashes(adapter, external):
     return hashes
 
 
-def _publish(base, stage, output, files, headers, groups, owned, identity, multiplier, device):
+def _device_identity(device):
+    return f"cuda:{torch.cuda.get_device_name()}" if device == "cuda" else device
+
+
+def _codec_identity(codec):
+    cls = f"{type(codec).__module__}.{type(codec).__qualname__}"
+    try:
+        raw = codec.codec_identity()
+    except AttributeError:
+        raw = None
+    if raw is None:
+        return {"class": cls, "resumable": False}, False
+    try:
+        config = json.loads(json.dumps(raw, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{type(codec).__qualname__}.codec_identity() must return finite JSON data") from exc
+    return {"class": cls, "config": config}, True
+
+
+def _stage_inventory(stage):
+    actual_files = set()
+    actual_dirs = set()
+    for entry in stage.rglob("*"):
+        rel = entry.relative_to(stage).as_posix()
+        if entry.is_symlink():
+            raise ValueError(f"unexpected symlink in partial directory: {rel}")
+        if entry.is_dir():
+            actual_dirs.add(rel)
+        elif entry.is_file():
+            actual_files.add(rel)
+        else:
+            raise ValueError(f"unexpected entry in partial directory: {rel}")
+    return actual_files, actual_dirs
+
+
+def _publish(base, stage, output, files, headers, groups, owned, identity, multiplier, device, *, resumable=True):
     progress = stage / _MANIFEST
+    tmp_manifest = progress.with_suffix(".tmp")
+    expected = set(files) | {_MANIFEST}
+    expected_dirs = {parent.as_posix() for name in expected for parent in Path(name).parents if parent != Path(".")}
     manifest = json.loads(progress.read_text()) if progress.exists() else None
     if manifest is None:
-        if any(p != progress.with_suffix(".tmp") for p in stage.iterdir()):
+        if any(p != tmp_manifest for p in stage.iterdir()):
             raise ValueError(f"unrecognized partial directory {stage}")
         manifest = {"inputs": identity, "shards": {}}
         _write_json(progress, manifest)
-    elif manifest["inputs"] != identity:
-        raise ValueError("partial export belongs to different inputs or merge settings")
+    else:
+        if not resumable or manifest["inputs"] != identity:
+            raise ValueError("partial export belongs to different inputs or merge settings")
+        actual_files, actual_dirs = _stage_inventory(stage)
+        unexpected = (actual_files - expected - {tmp_manifest.name}) | (actual_dirs - expected_dirs)
+        if unexpected:
+            raise ValueError(f"unrecognized entries in partial directory {stage}: {sorted(unexpected)}")
     by_shard = defaultdict(list)
     for key, info in headers.items():
         by_shard[info.shard].append((key, info))
@@ -301,7 +346,11 @@ def _publish(base, stage, output, files, headers, groups, owned, identity, multi
             base, stage, shard, entries, groups[shard], owned, headers, multiplier, device
         )
         _write_json(progress, manifest)
-    for name in files.keys() - by_shard.keys():
+    ancillary = files.keys() - by_shard.keys()
+    extra_safetensors = sorted(name for name in ancillary if name.endswith(".safetensors"))
+    if extra_safetensors:
+        raise ValueError(f"ambiguous base layout: unindexed safetensors files {extra_safetensors}")
+    for name in ancillary:
         dst = stage / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.unlink(missing_ok=True)
@@ -310,8 +359,16 @@ def _publish(base, stage, output, files, headers, groups, owned, identity, multi
             raise ValueError(f"{name}: copied file hash differs")
         _fsync(dst)
         _fsync(dst.parent)
+    tmp_manifest.unlink(missing_ok=True)
+    actual_files, actual_dirs = _stage_inventory(stage)
+    if actual_files != expected or actual_dirs != expected_dirs:
+        raise ValueError(
+            f"partial directory inventory disagrees with expected layout: "
+            f"unexpected={sorted((actual_files - expected) | (actual_dirs - expected_dirs))}, "
+            f"missing={sorted((expected - actual_files) | (expected_dirs - actual_dirs))}"
+        )
     _fsync(stage)
-    stage.rename(output)
+    _rename_noreplace(stage, output)
     _fsync(output.parent)
 
 
@@ -330,7 +387,7 @@ def merge_lora_adapter(
 ):
     """Publish a merged HF directory. A retry verifies and reuses complete shards in its sibling partial directory."""
     base, adapter, output = (Path(p).resolve() for p in (base, adapter, output))
-    if output.exists():
+    if os.path.lexists(output):
         raise FileExistsError(output)
     if output.is_relative_to(base) or output.is_relative_to(adapter):
         raise ValueError("output must be outside the immutable input directories")
@@ -341,6 +398,13 @@ def merge_lora_adapter(
     files = _base_files(base)
     if _MANIFEST in files:
         raise ValueError(f"base already contains {_MANIFEST}")
+    indexed_shards = {info.shard for info in headers.values()}
+    extra_safetensors = sorted(name for name in files if name.endswith(".safetensors") and name not in indexed_shards)
+    if extra_safetensors:
+        raise ValueError(f"ambiguous base layout: unindexed safetensors files {extra_safetensors}")
+    codec_entries = [_codec_identity(codec) for codec in codecs]
+    codec_identities = [entry for entry, _ in codec_entries]
+    resumable = all(ok for _, ok in codec_entries)
     with open_export_factors(
         adapter, config, scratch_parent=output.parent, parametrization_file=parametrization_file, allow_peft=True
     ) as source:
@@ -351,12 +415,12 @@ def merge_lora_adapter(
         )
         identity = {
             "writer_version": 1,
-            "codecs": [type(codec).__qualname__ for codec in codecs],
+            "codecs": codec_identities,
             "recipe": recipe,
-            "device": device,
+            "device": _device_identity(device),
             "rank": run.lora_rank,
             "alpha": run.lora_alpha,
-            "factor_dtype": "BF16",
+            "factor_dtype": "BF16" if (adapter / ADAPTER_STATE_DIRNAME).is_dir() else "native",
             "base_revision": revision,
             "base_manifest_sha256": parent_manifest,
             "base_files": base_hashes,
@@ -367,7 +431,7 @@ def merge_lora_adapter(
         fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if output.exists():
+            if os.path.lexists(output):
                 raise FileExistsError(output)
             precision = torch.get_float32_matmul_precision()
             try:
@@ -383,6 +447,7 @@ def merge_lora_adapter(
                     identity,
                     run.lora_alpha / run.lora_rank,
                     device,
+                    resumable=resumable,
                 )
             finally:
                 torch.set_float32_matmul_precision(precision)
