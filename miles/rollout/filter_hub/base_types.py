@@ -45,6 +45,7 @@ class MetricGatherer:
         self._unfiltered_reward_sum = 0.0
         self._unfiltered_reward_count = 0
         self._forcing_refused_turns = 0
+        self._aborted_trajectory_drop_count = 0
 
     def on_group_before_dynamic_filter(self, args: argparse.Namespace, group: list) -> None:
         for sample in _iter_group_samples(group):
@@ -67,6 +68,9 @@ class MetricGatherer:
             return
         self._dynamic_filter_drop_reason_count[reason] += 1
 
+    def on_aborted_trajectories_drop(self, trajectories: list):
+        self._aborted_trajectory_drop_count += len(trajectories)
+
     def collect(self):
         metrics = {
             f"rollout/dynamic_filter/drop_{reason}": count
@@ -76,6 +80,8 @@ class MetricGatherer:
             metrics["rollout/raw_reward"] = self._unfiltered_reward_sum / self._unfiltered_reward_count
         if self._forcing_refused_turns:
             metrics["rollout/r3/forcing_refused_turns"] = self._forcing_refused_turns
+        if self._aborted_trajectory_drop_count:
+            metrics["rollout/aborted_trajectories_dropped"] = self._aborted_trajectory_drop_count
         return metrics
 
 
