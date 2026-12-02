@@ -51,6 +51,8 @@ class SessionServerConfig(FrozenStrictBaseModel):
     shared_media_dir: str | None
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
+    # True when backend_url is an external rollout service URL whose inference URL is discovered via GET /info.
+    resolve_external_inference_url: bool
 
 
 def compute_session_server_config(
@@ -95,6 +97,7 @@ def compute_session_server_config(
         multimodal_token_space_processing=args.multimodal_token_space_processing,
         shared_media_dir=args.shared_media_dir,
         replay_layer_splits=args.replay_layer_splits,
+        resolve_external_inference_url=args.rollout_external_url is not None,
     )
 
 
