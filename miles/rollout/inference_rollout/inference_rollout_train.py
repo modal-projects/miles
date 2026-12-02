@@ -32,8 +32,8 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     assert not state.aborted
     state.aborted = True
 
-    # The controller owns the engine addresses and credentials for each model.
-    provider = state.inference_controller_provider
+    # The controller owns the engine addresses and credentials for each model; external rollouts have no managed pool.
+    provider = None if getattr(args, "rollout_external_url", None) is not None else state.inference_controller_provider
     if args.dynamo_config is not None and provider is None:
         raise ValueError("Dynamo abort requires the inference-controller provider")
     if provider is not None:
