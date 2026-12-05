@@ -1,6 +1,9 @@
 import re
 
+import torch
+
 _PREFIX = "language_model.model"
+_KIMI_K3_KDA_HEAD_DIM = 128
 
 _DIRECT_NAMES = {
     "module.module.embedding.word_embeddings.weight": f"{_PREFIX}.embed_tokens.weight",
@@ -90,6 +93,14 @@ def convert_kimi_k3_to_hf(args, name, param):
             (f"{shared_prefix}.gate_proj.weight", gate),
             (f"{shared_prefix}.up_proj.weight", up),
         ]
+
+    if rest == "self_attention.linear_attn.A_log":
+        # Kimi-K3 HF checkpoints store A_log as [head_dim] (128), while Megatron trains only the
+        # active num_heads (96) entries; pad the unused tail back to canonical HF shape so gpu-delta
+        # and HF exports match the checkpoint schema (SGLang narrows back to [:num_heads]).
+        if param.ndim == 1 and param.shape[0] < _KIMI_K3_KDA_HEAD_DIM:
+            param = torch.nn.functional.pad(param, (0, _KIMI_K3_KDA_HEAD_DIM - param.shape[0]))
+        return [(f"{layer_prefix}.self_attn.A_log", param)]
 
     if rest in _OUTPUT_HEAD_NAMES:
         return [(_OUTPUT_HEAD_NAMES[rest], param)]

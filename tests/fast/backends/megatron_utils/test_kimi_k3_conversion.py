@@ -31,3 +31,14 @@ def test_fused_fc1_splits_gate_before_up():
     ]
     assert expert[0][1].tolist() == [[0, 1], [2, 3]]
     assert expert[1][1].tolist() == [[4, 5], [6, 7]]
+
+
+def test_a_log_pads_active_heads_to_canonical_head_dim():
+    """Megatron holds only the 96 active KDA heads; HF checkpoints store A_log as [128]."""
+    out = _convert("module.module.decoder.layers.0.self_attention.linear_attn.A_log", shape=(96,))
+    assert len(out) == 1
+    name, tensor = out[0]
+    assert name == "language_model.model.layers.0.self_attn.A_log"
+    assert tuple(tensor.shape) == (128,)
+    assert tensor[:96].tolist() == list(range(96))
+    assert tensor[96:].tolist() == [0] * 32
