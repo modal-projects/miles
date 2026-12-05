@@ -49,8 +49,9 @@ def _resolved(config: dict) -> dict:
     filled in the same way whether the dict is config.json or a to_dict()."""
     try:
         config = transformers.AutoConfig.for_model(**config).to_dict()
-    except ValueError:
-        # a model_type transformers does not know (remote code): only the expert count aliases are resolved
+    except (ValueError, IndexError):
+        # a model_type transformers does not know (remote code) or a pruned remote-code config
+        # whose built-in class rejects unpruned layer lists: only the expert count aliases are resolved
         config = dict(config)
     counts = {config[alias] for alias in _EXPERT_COUNT_ALIASES if config.get(alias) is not None}
     assert len(counts) <= 1, f"conflicting expert counts {counts} in {config.get('model_type')!r}'s config"
