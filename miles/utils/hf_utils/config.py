@@ -78,6 +78,7 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         base_class="Qwen4ExpConfig",
         compat_class_name="Qwen4MoeConfig",
         auto_model_classes=(),
+        override_hf_native=True,
         normalize_kwargs="_normalize_qwen4_moe_kwargs",
     ),
 )
