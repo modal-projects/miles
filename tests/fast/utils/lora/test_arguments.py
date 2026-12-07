@@ -409,3 +409,35 @@ def test_a_packed_expert_shared_outer_adapter_refuses_hf_exports_at_launch(monke
         lora_arguments._assert_adapter_layout_defined(_gpt_oss_export_args(monkeypatch))
     lora_arguments._assert_adapter_layout_defined(_gpt_oss_export_args(monkeypatch, experts_shared_outer_loras=False))
     lora_arguments._assert_adapter_layout_defined(_gpt_oss_export_args(monkeypatch, save_hf=None))
+
+
+@pytest.mark.parametrize("legacy_flag", [None, False, True])
+def test_multi_lora_accepts_upstream_sglang_without_legacy_attention_dp(legacy_flag):
+    args = Namespace(
+        multi_lora_n_adapters=2,
+        lora_rank=32,
+        lora_adapter_path=None,
+        train_backend="megatron",
+        allgather_cp=False,
+        pipeline_model_parallel_size=1,
+        qkv_format="thd",
+        optimizer="adam",
+        colocate=False,
+        indep_dp=False,
+        ft_components=[],
+        offload_train=False,
+        enable_witness=False,
+        sglang_tokenizer_worker_num=1,
+        sglang_attn_dp_size=1,
+        sglang_dp_size=1,
+        calculate_per_token_loss=False,
+        entry="serve",
+        save=None,
+    )
+    if legacy_flag is not None:
+        args.sglang_enable_dp_attention = legacy_flag
+    lora_arguments.validate_multi_lora_args(args)
+    assert args.multi_lora
+    args.sglang_attn_dp_size = 2
+    with pytest.raises(AssertionError, match="cannot run on SGLang attention DP"):
+        lora_arguments.validate_multi_lora_args(args)
