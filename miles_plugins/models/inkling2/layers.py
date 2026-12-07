@@ -21,6 +21,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
 from miles.utils.replay_base import routing_replay_manager
+from miles_plugins.models.inkling2.loop import MessageController
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
     attn_res_partial,
@@ -43,7 +44,10 @@ class Inkling2RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.out_dtype = config.params_dtype
-        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=config.params_dtype))
+        dtype = torch.float32 if config.inkling2.loop is not None else config.params_dtype
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        if config.inkling2.loop is not None:
+            mark_keep_in_fp32(self.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return rms_norm(x, self.weight, self.eps, self.out_dtype)
@@ -261,24 +265,42 @@ class Inkling2TransformerLayer(TransformerLayer):
         if inkling2.expert_fake_quant:
             for linear in (self.mlp.experts.linear_fc1, self.mlp.experts.linear_fc2):
                 linear.expert_format = inkling2.expert_fake_quant[self.layer_idx]
+        if inkling2.loop is not None and inkling2.loop.core_start <= self.layer_idx < inkling2.loop.core_end:
+            self.controllers = nn.ModuleDict(
+                {name: MessageController(hidden, inkling2.loop.gate_rank) for name in ("attn", "k", "v", "mlp")}
+            )
+            for parameter in self.controllers.parameters():
+                mark_keep_in_fp32(parameter)
         self.mlp_query = nn.Parameter(torch.zeros(hidden, dtype=torch.float32))
         mark_keep_in_fp32(self.mlp_query)
         if self.layer_number == self.config.num_layers:
             self.output_query = nn.Parameter(torch.zeros(hidden, dtype=torch.float32))
             mark_keep_in_fp32(self.output_query)
 
-    def _attention_input(self, partial: torch.Tensor, blocks: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    def _attention_input(
+        self, partial: torch.Tensor, blocks: list[torch.Tensor], messages=None
+    ) -> tuple[torch.Tensor, ...]:
         if blocks:
             queries = self.attn_query.view(-1, partial.shape[-1])
             mixed = attn_res_mix([*blocks, partial], queries, normalize_values=self.inkling2.attn_res_normalize_values)
         else:
             mixed = [partial] * (1 if self.is_local else 3)
+        if messages is not None:
+            queries, bank, index = messages
+            if self.is_local:
+                mixed = mixed * 3
+            mixed = [
+                self.controllers[name](value, queries(bank, index, name))
+                for name, value in zip(("attn", "k", "v"), mixed, strict=True)
+            ]
+            if self.is_local:
+                return tuple(self.attn_norm(value) for value in mixed)
         if self.is_local:
             normed = self.attn_norm(mixed[0])
             return normed, normed, normed
         return self.q_input_norm(mixed[0]), self.k_input_norm(mixed[1]), self.v_input_norm(mixed[2])
 
-    def _mlp_input(self, partial, blocks, attention, is_boundary) -> torch.Tensor:
+    def _mlp_input(self, partial, blocks, attention, is_boundary, messages=None) -> torch.Tensor:
         normalize = self.inkling2.attn_res_normalize_values
         if is_boundary:
             (mixed,) = attn_res_mix(
@@ -290,16 +312,21 @@ class Inkling2TransformerLayer(TransformerLayer):
             )
         else:
             mixed = attn_res_partial(partial, attention, normalize_values=normalize)
+        if messages is not None:
+            queries, bank, index = messages
+            mixed = self.controllers["mlp"](mixed, queries(bank, index, "mlp"))
         return self.pre_mlp_layernorm(mixed)
 
-    def forward(self, hidden_states, attention_mask=None, context=None, packed_seq_params=None, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, context=None, packed_seq_params=None, loop_messages=None, **kwargs
+    ):
         del attention_mask, kwargs
         partial = hidden_states
         blocks = list(context.unbind(-2)) if context is not None else []
         is_boundary = self.layer_idx % self.inkling2.n_layers_per_attn_res_block == 0
 
-        attention = self.self_attention(self._attention_input(partial, blocks), packed_seq_params)
-        mlp_input = self._mlp_input(partial, blocks, attention, is_boundary)
+        attention = self.self_attention(self._attention_input(partial, blocks, loop_messages), packed_seq_params)
+        mlp_input = self._mlp_input(partial, blocks, attention, is_boundary, loop_messages)
         mlp_output, _ = self.mlp(mlp_input)
         seqlens = seqlens_from_packed(packed_seq_params, mlp_output.shape[0])
         positions = positions_in_sequence(seqlens, mlp_output.device)

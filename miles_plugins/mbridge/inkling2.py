@@ -37,7 +37,7 @@ def dequantize_mxfp8(weight, scales) -> torch.Tensor:
 
 
 # older checkpoints declare inkling2_mm_model
-@register_model(["inkling2", "inkling2_mm_model"])
+@register_model(["inkling2", "inkling2_mm_model", "inkling2_loop"])
 class Inkling2Bridge(Qwen2MoEBridge):
     _CONFIG_MAPPING = {
         "num_layers": "num_hidden_layers",

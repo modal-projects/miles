@@ -1,4 +1,10 @@
-def model_args(num_layers: int = 48, num_experts: int = 384) -> str:
+def model_args(
+    num_layers: int = 48,
+    num_experts: int = 384,
+    hidden_size: int = 4608,
+    intermediate_size: int = 2304,
+    num_attention_heads: int = 48,
+) -> str:
     # Inkling2 (48 layers, 384 routed experts, top-8). The model provider builds the
     # TransformerConfig from the checkpoint's text_config; these flags keep megatron's
     # argument validation and checkpoint metadata consistent with it.
@@ -6,9 +12,9 @@ def model_args(num_layers: int = 48, num_experts: int = 384) -> str:
         "--custom-model-provider-path miles_plugins.models.inkling2.model.inkling2_model_provider "
         "--disable-bias-linear "
         f"--num-layers {num_layers} "
-        "--hidden-size 4608 "
-        "--ffn-hidden-size 2304 "
-        "--num-attention-heads 48 "
+        f"--hidden-size {hidden_size} "
+        f"--ffn-hidden-size {intermediate_size} "
+        f"--num-attention-heads {num_attention_heads} "
         "--group-query-attention "
         "--num-query-groups 8 "
         "--kv-channels 128 "
@@ -21,7 +27,7 @@ def model_args(num_layers: int = 48, num_experts: int = 384) -> str:
         "--max-position-embeddings 1048576 "
         # MoE
         f"--num-experts {num_experts} "
-        "--moe-ffn-hidden-size 2304 "
+        f"--moe-ffn-hidden-size {intermediate_size} "
         "--moe-router-topk 8 "
         "--moe-router-score-function sigmoid "
         "--moe-router-enable-expert-bias "

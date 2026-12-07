@@ -14,8 +14,9 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.tensor_parallel.mappings import copy_to_tensor_model_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 from miles.backends.megatron_utils.megatron_to_hf.inkling2 import (
@@ -32,6 +33,7 @@ from miles_plugins.models.inkling2.layers import (
     Inkling2RowParallelGroupedLinear,
     Inkling2TransformerLayer,
 )
+from miles_plugins.models.inkling2.loop import LoopConfig, LoopQueries, run_layer, run_loop
 from miles_plugins.models.inkling2.ops import softcap_logits
 
 if TYPE_CHECKING:
@@ -68,17 +70,19 @@ class Inkling2Config:
     unpadded_vocab_size: int
     # Per layer, the format the trainer fake-quantizes trained expert weights to; empty keeps bf16.
     expert_fake_quant: tuple[str, ...] = ()
+    loop: LoopConfig | None = None
 
     @classmethod
     def from_text_config(cls, text_cfg: dict) -> Inkling2Config:
         assert text_cfg["n_shared_experts"] == 0, "Inkling2 shared experts are not implemented"
-        assert not text_cfg["pre_norm_pre_affine"] and not text_cfg["final_norm_pre_affine"]
+        assert not text_cfg.get("pre_norm_pre_affine", False) and not text_cfg.get("final_norm_pre_affine", False)
         assert text_cfg["use_gate_bias"]
         # older checkpoints name the block size n_layers_per_attnres_block
         block = "n_layers_per_attn_res_block"
         block_size = text_cfg[block] if block in text_cfg else text_cfg["n_layers_per_attnres_block"]
-        names = cls.__dataclass_fields__.keys() - {"local_layer_ids", "expert_fake_quant", block}
+        names = cls.__dataclass_fields__.keys() - {"local_layer_ids", "expert_fake_quant", "loop", block}
         return cls(
+            loop=LoopConfig.from_text_config(text_cfg),
             local_layer_ids=frozenset(text_cfg["local_layer_ids"]),
             n_layers_per_attn_res_block=block_size,
             **{n: text_cfg[n] for n in names},
@@ -174,11 +178,42 @@ class Inkling2LMHead(LinearCrossEntropyModule):
         return F.linear(input_.float(), weight.float()), None
 
 
+class Inkling2LoopBlock(TransformerBlock):
+    """Keep Megatron's parameter tree while visiting Mini's core layers repeatedly."""
+
+    def forward(self, hidden_states, attention_mask=None, *, packed_seq_params=None, **kwargs):
+        del attention_mask
+        if kwargs.get("inference_context") is not None:
+            raise ValueError("Inkling2 Mini's Megatron decoder supports training only")
+        loop = self.config.inkling2.loop
+        hidden_states = run_loop(
+            self.layers,
+            hidden_states,
+            loop,
+            self.loop_queries,
+            lambda layer, partial, blocks, messages: run_layer(
+                layer,
+                partial,
+                blocks,
+                messages,
+                packed_seq_params,
+                recompute=self.config.recompute_granularity == "full",
+            ),
+        )
+        return self.final_layernorm(hidden_states)
+
+
 class Inkling2GPTModel(GPTModel):
     """GPTModel with the normalized embedding and soft-capped, vocab-masked fp32 logits."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if (loop := self.config.inkling2.loop) is not None:
+            # Preserve the decoder's checkpoint names and already-created Megatron layers.
+            self.decoder.__class__ = Inkling2LoopBlock
+            self.decoder.loop_queries = LoopQueries(self.config.hidden_size, loop.core_end - loop.core_start)
+            for parameter in self.decoder.loop_queries.parameters():
+                mark_keep_in_fp32(parameter)
         if self.pre_process:
             self.embed_norm = Inkling2RMSNorm(self.config, self.config.hidden_size, self.config.inkling2.rms_norm_eps)
         if self.post_process:

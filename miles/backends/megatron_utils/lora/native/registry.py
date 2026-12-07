@@ -215,6 +215,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "inkling_mm_model": inkling,
         "inkling2": inkling2,
         "inkling2_mm_model": inkling2,
+        "inkling2_loop": inkling2,
+        "inkling2_loop_text": inkling2,
     }
 
 
