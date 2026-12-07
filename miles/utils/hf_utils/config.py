@@ -46,7 +46,19 @@ def _normalize_deepseek_v41_kwargs(kwargs: dict) -> dict:
     return kwargs
 
 
+def _normalize_inkling2_mini_kwargs(kwargs: dict) -> dict:
+    return {"tie_word_embeddings": False, **kwargs}
+
+
 _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
+    _HFConfigAlias(
+        model_type="inkling2_loop",
+        base_module="transformers.configuration_utils",
+        base_class="PretrainedConfig",
+        compat_class_name="Inkling2LoopConfig",
+        auto_model_classes=(),
+        normalize_kwargs="_normalize_inkling2_mini_kwargs",
+    ),
     _HFConfigAlias(
         model_type="deepseek_v32",
         base_module="transformers.models.deepseek_v3.configuration_deepseek_v3",
