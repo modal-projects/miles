@@ -14,7 +14,7 @@ from miles.backends.megatron_utils.lora.native.registry import resolve_adapter_t
 from miles.backends.megatron_utils.lora.native.registry import validate_native_lora_args
 from miles.backends.megatron_utils.lora.native.spec.attention import GQAAttentionSpec, MLAAttentionSpec
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
-from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
+from miles.utils.lora.hf_lora_targets import get_hf_lora_targets, resolve_hf_lora_targets
 
 
 def _assert_supported_architecture(config, tp_size: int = 1) -> None:
@@ -410,3 +410,40 @@ class TestQwen35GDNTargets:
         """SGLang stacks the components only as complete q/k/v/z and b/a groups."""
         with pytest.raises(AssertionError, match="selected together"):
             _qwen3_5_resolve([f"{_GDN35}{leaf}" for leaf in leaves])
+
+
+def test_qwen4_text_lora_targets_exclude_ple_and_replicated_gdn():
+    config = {"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}
+    targets = get_hf_lora_targets(config)
+    assert any("self_attn.q_proj" in target for target in targets.attention)
+    assert any("mlp.experts.gate_up_proj" in target for target in targets.mlp)
+    assert not any("linear_attn" in target or "ple" in target for target in targets.attention + targets.mlp)
+    assert all(target.startswith("model.language_model.layers.") for target in targets.attention + targets.mlp)
+    spec = MODEL_SPECS["qwen4_moe"]
+    assert spec.has_linear_attention_layers
+    assert spec.linear_attention is None
+    assert spec.attaches("model.language_model.layers.3.self_attn.q_proj")
+    assert not spec.attaches("model.language_model.layers.0.linear_attn.in_proj_qkv")
+
+
+@pytest.mark.parametrize(
+    "host_path,expected",
+    [
+        ("self_attention.linear_qkv", "self_attn"),
+        ("mlp.experts.linear_fc1", "mlp.experts"),
+        ("mlp.shared_experts.linear_fc1", "mlp.shared_expert"),
+    ],
+)
+def test_qwen4_adapter_names_follow_packed_checkpoint_namespace(host_path, expected):
+    layer = nn.Module()
+    layer.layer_number = 4
+    parent = layer
+    for name in host_path.split("."):
+        parent.add_module(name, nn.Module())
+        parent = getattr(parent, name)
+    parent.register_parameter("weight0", nn.Parameter(torch.empty(2, 2)))
+    naming = MODEL_SPECS["qwen4_moe"].declared_naming
+    assert naming.block_prefix(layer, parent.weight0, ["gate_proj", "up_proj"]) == (
+        f"model.language_model.layers.3.{expected}."
+    )
+    assert naming.output_head_prefix(parent.weight0) == "lm_head."

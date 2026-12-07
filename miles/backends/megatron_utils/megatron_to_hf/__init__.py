@@ -70,7 +70,7 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3moe_to_hf(args.backend, name, param)
     elif "qwen3next" in model_name:
         converted_named_tensors = convert_qwen3_next_to_hf(args, name, param)
-    elif "qwen3_8_next" in model_name or "qwen4_exp" in model_name or "qwen3.8_next" in model_name:
+    elif any(name in model_name for name in ("qwen3_8_next", "qwen4_exp", "qwen3.8_next", "qwen4moe", "qwen4_moe")):
         converted_named_tensors = convert_qwen3_8_next_to_hf(args, name, param)
     elif "qwen3_5" in model_name or "qwen3_6" in model_name:
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
@@ -115,8 +115,7 @@ def convert_lora_to_hf(args, model_name, name, param):
     import warnings
 
     warnings.warn(
-        "convert_lora_to_hf uses incorrect hardcoded name mapping for fused layers. "
-        "Use AutoBridge.export_adapter_weights instead.",
+        "convert_lora_to_hf uses incorrect hardcoded name mapping for fused layers. Use AutoBridge.export_adapter_weights instead.",
         DeprecationWarning,
         stacklevel=2,
     )

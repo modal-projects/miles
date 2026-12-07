@@ -316,6 +316,12 @@ _HF_LORA_MODELS = {
     "qwen3": _HfLoraModelSpec(_dense_targets, tinker_name_renames=_TINKER_RENAMES),
     "qwen3_moe": _HfLoraModelSpec(_qwen3_moe_targets, tinker_name_renames=_TINKER_RENAMES),
     "qwen3_next": _HfLoraModelSpec(_qwen3_next_targets),
+    "qwen4_moe": _HfLoraModelSpec(
+        lambda config: (_QKVO_ATTENTION, _PACKED_EXPERTS + _QWEN_SHARED_EXPERT),
+        layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        tinker_name_renames=_TINKER_RENAMES,
+    ),
     "qwen3_5_text": _HfLoraModelSpec(
         _qwen3_5_targets,
         build_whole_fused_attention=_qwen3_5_whole_fused_attention,
@@ -488,10 +494,10 @@ def gdn_in_proj_served_targets(modules: list[str], hf_targets: list[str], hf_blo
             leaves_by_block.setdefault(block, set()).add(leaf)
     for block, leaves in leaves_by_block.items():
         for group in GDN_IN_PROJ_SERVED_GROUPS:
-            assert leaves & group in (set(), group), (
-                f"GDN LoRA needs {sorted(group)} selected together in {block or hf_block} "
-                f"(got {sorted(leaves & group)}): SGLang serves the components only as a stacked group"
-            )
+            assert leaves & group in (
+                set(),
+                group,
+            ), f"GDN LoRA needs {sorted(group)} selected together in {block or hf_block} (got {sorted(leaves & group)}): SGLang serves the components only as a stacked group"
     gdn_modules = [module for module in modules if module.rpartition(".")[0].endswith(hf_block)]
     served = []
     for target in hf_targets:
