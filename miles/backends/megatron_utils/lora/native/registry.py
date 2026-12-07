@@ -126,6 +126,26 @@ def _glm5_next_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _qwen4_arch_spec() -> LoRAArchSpec:
+    return replace(
+        _arch_spec(
+            HybridGQAGDNAttentionSpec(),
+            has_linear_attention_layers=True,
+            experts=PackedGroupedExpertsSpec(),
+        ),
+        declared_naming=DeclaredNaming(
+            "model.language_model.layers.",
+            {
+                "self_attention.": "self_attn.",
+                "mlp.experts.": "mlp.experts.",
+                "mlp.shared_experts.": "mlp.shared_expert.",
+                "mlp.": "mlp.",
+            },
+            output_head="lm_head",
+        ),
+    )
+
+
 def _shared_outer_serving_targets(targets: list[str]) -> list[str]:
     """Shared-outer export stores the expert dimension in each tensor, not in its name."""
     return [target.replace(".experts.*.", ".experts.") for target in targets]
@@ -170,11 +190,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5_moe,
         "qwen3_next": replace(hybrid, experts=HFGroupedExpertsSpec()),
-        "qwen4_moe": _arch_spec(
-            HybridGQAGDNAttentionSpec(),
-            has_linear_attention_layers=True,
-            experts=PackedGroupedExpertsSpec(),
-        ),
+        "qwen4_moe": _qwen4_arch_spec(),
         "deepseek_v3": mla_moe,
         "deepseek_v32": mla_moe,
         # its converter names the output head `head`, which no adapter here has been validated on

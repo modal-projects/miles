@@ -416,3 +416,26 @@ def test_qwen4_text_lora_targets_exclude_ple_and_replicated_gdn():
     assert spec.linear_attention is None
     assert spec.attaches("model.language_model.layers.3.self_attn.q_proj")
     assert not spec.attaches("model.language_model.layers.0.linear_attn.in_proj_qkv")
+
+
+@pytest.mark.parametrize(
+    "host_path,expected",
+    [
+        ("self_attention.linear_qkv", "self_attn"),
+        ("mlp.experts.linear_fc1", "mlp.experts"),
+        ("mlp.shared_experts.linear_fc1", "mlp.shared_expert"),
+    ],
+)
+def test_qwen4_adapter_names_follow_packed_checkpoint_namespace(host_path, expected):
+    layer = nn.Module()
+    layer.layer_number = 4
+    parent = layer
+    for name in host_path.split("."):
+        parent.add_module(name, nn.Module())
+        parent = getattr(parent, name)
+    parent.register_parameter("weight0", nn.Parameter(torch.empty(2, 2)))
+    naming = MODEL_SPECS["qwen4_moe"].declared_naming
+    assert naming.block_prefix(layer, parent.weight0, ["gate_proj", "up_proj"]) == (
+        f"model.language_model.layers.3.{expected}."
+    )
+    assert naming.output_head_prefix(parent.weight0) == "lm_head."
