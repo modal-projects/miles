@@ -170,6 +170,11 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5_moe,
         "qwen3_next": replace(hybrid, experts=HFGroupedExpertsSpec()),
+        "qwen4_moe": _arch_spec(
+            HybridGQAGDNAttentionSpec(),
+            has_linear_attention_layers=True,
+            experts=PackedGroupedExpertsSpec(),
+        ),
         "deepseek_v3": mla_moe,
         "deepseek_v32": mla_moe,
         # its converter names the output head `head`, which no adapter here has been validated on
@@ -201,9 +206,7 @@ def resolve_config_spec(hf_config: dict) -> tuple[str, LoRAArchSpec]:
     ]
     model_type = next((candidate for candidate in candidates if candidate in MODEL_SPECS), None)
     assert model_type is not None, (
-        f"native LoRA has no spec registered for model_type {candidates}. Registered architectures: "
-        f"{sorted(MODEL_SPECS)}. Verify the adapter math for this architecture and register it in "
-        "miles.backends.megatron_utils.lora.native.registry.MODEL_SPECS, or use --megatron-to-hf-mode bridge."
+        f"native LoRA has no spec registered for model_type {candidates}. Registered architectures: {sorted(MODEL_SPECS)}. Verify the adapter math for this architecture and register it in miles.backends.megatron_utils.lora.native.registry.MODEL_SPECS, or use --megatron-to-hf-mode bridge."
     )
     return model_type, MODEL_SPECS[model_type]
 
@@ -227,9 +230,7 @@ def resolve_adapter_targets(
     implementations) the target selectors themselves are checked.
     """
     assert lora_type == "canonical_lora", (
-        "native LoRA gives every HF projection its own lora_A, which is --lora-type canonical_lora; "
-        f"--lora-type {lora_type} shares one lora_A across each fused projection on bridge. Drop --lora-type, "
-        "or use --megatron-to-hf-mode bridge"
+        f"native LoRA gives every HF projection its own lora_A, which is --lora-type canonical_lora; --lora-type {lora_type} shares one lora_A across each fused projection on bridge. Drop --lora-type, or use --megatron-to-hf-mode bridge"
     )
     _model_type, spec = resolve_config_spec(hf_config)
     assert (
@@ -242,9 +243,7 @@ def resolve_adapter_targets(
     selected = [module for module in hf_modules if any(matches_lora_target(module, t) for t in hf_targets)]
     unattachable = [module for module in selected or hf_targets if not spec.attaches(module)]
     assert not unattachable, (
-        f"native LoRA ({spec.name} spec) does not implement adapters for {unattachable[:8]}"
-        f"{' ...' if len(unattachable) > 8 else ''}. Select supported projections (e.g. "
-        f"--target-modules {attention_target_modules_csv(hf_config)}) or use --megatron-to-hf-mode bridge."
+        f"native LoRA ({spec.name} spec) does not implement adapters for {unattachable[:8]}{' ...' if len(unattachable) > 8 else ''}. Select supported projections (e.g. --target-modules {attention_target_modules_csv(hf_config)}) or use --megatron-to-hf-mode bridge."
     )
     if spec.mlp.gated_linear_unit:
         _assert_shared_expert_up_proj_has_gate_proj(selected or hf_targets)
@@ -262,31 +261,26 @@ def validate_native_lora_args(args, hf_modules: list[str]) -> None:
     ``hf_modules`` are the checkpoint's HF module names.
     """
     assert not args.overlap_param_gather, (
-        "native LoRA does not support --overlap-param-gather: sibling-module adapter attachment has not "
-        "been validated against MCore's bucket prefetch ordering."
+        "native LoRA does not support --overlap-param-gather: sibling-module adapter attachment has not been validated against MCore's bucket prefetch ordering."
     )
     assert not args.moe_shared_expert_overlap, (
-        "native LoRA does not support --moe-shared-expert-overlap: the dispatcher owns the shared-expert "
-        "communication, so the adapter's gather/reduce no longer matches the module's parallel mode."
+        "native LoRA does not support --moe-shared-expert-overlap: the dispatcher owns the shared-expert communication, so the adapter's gather/reduce no longer matches the module's parallel mode."
     )
     assert not args.overlap_grad_reduce, (
-        "native LoRA does not support --overlap-grad-reduce: replicated adapter gradients need a "
-        "tensor-parallel sum over the buffer MCore's in-flight data-parallel reduce-scatter writes."
+        "native LoRA does not support --overlap-grad-reduce: replicated adapter gradients need a tensor-parallel sum over the buffer MCore's in-flight data-parallel reduce-scatter writes."
     )
     _model_type, spec = resolve_checkpoint_spec(args.hf_checkpoint)
-    assert (
-        not _selects_experts(spec, hf_modules, args.hf_lora_targets) or args.expert_tensor_parallel_size == 1
-    ), f"native {spec.name} expert LoRA assumes --expert-tensor-parallel-size 1"
+    assert not _selects_experts(spec, hf_modules, args.hf_lora_targets) or args.expert_tensor_parallel_size == 1, (
+        f"native {spec.name} expert LoRA assumes --expert-tensor-parallel-size 1"
+    )
     if spec.lm_head is not None and _selects_head(spec, hf_modules, args.hf_lora_targets):
         if isinstance(spec.lm_head, LMHeadSpec):
             assert args.vocab_size is not None, "native LoRA's lm_head adapter exports over --vocab-size; set it"
         assert not args.enable_mtp_training, (
-            "native LoRA's lm_head adapter does not support --enable-mtp-training: the MTP heads reuse the output "
-            "layer, so their loss would train the adapter"
+            "native LoRA's lm_head adapter does not support --enable-mtp-training: the MTP heads reuse the output layer, so their loss would train the adapter"
         )
         assert args.untie_embeddings_and_output_weights or not exports_hf_snapshots(args), (
-            "a tied lm_head adapter cannot be merged into HF weights (it would change the input embedding); "
-            "drop --save-hf / eval snapshots or the unembed target"
+            "a tied lm_head adapter cannot be merged into HF weights (it would change the input embedding); drop --save-hf / eval snapshots or the unembed target"
         )
 
 
@@ -312,8 +306,7 @@ def _assert_fixed_target_layout(spec: LoRAArchSpec, hf_config: dict, hf_targets:
     missing = sorted(set(layout) - set(hf_targets) - optional)
     unexpected = sorted(set(hf_targets) - set(layout))
     assert not (missing or unexpected), (
-        f"native {spec.name} LoRA requires its verified adapter layout (missing={missing}, "
-        f"unexpected={unexpected}); omit --target-modules and --exclude-modules to use it"
+        f"native {spec.name} LoRA requires its verified adapter layout (missing={missing}, unexpected={unexpected}); omit --target-modules and --exclude-modules to use it"
     )
 
 
@@ -330,9 +323,9 @@ def _assert_shared_expert_up_proj_has_gate_proj(hf_targets: list[str]) -> None:
         # a bare leaf selector may reach a shared expert
         if (not block or _SHARED_EXPERT_BLOCK.search(block)) and "up_proj" in leaves and "gate_proj" not in leaves
     )
-    assert (
-        not lone_up_projs
-    ), f"native LoRA needs gate_proj selected with {lone_up_projs}: SGLang drops a shared expert's lone up_proj"
+    assert not lone_up_projs, (
+        f"native LoRA needs gate_proj selected with {lone_up_projs}: SGLang drops a shared expert's lone up_proj"
+    )
 
 
 def attention_target_modules_csv(hf_config: dict) -> str:
@@ -390,8 +383,7 @@ def preflight_native_lora(
 
     if model_args_script is not None and not os.path.exists(model_args_script):
         assert not strict, (
-            f"[lora-preflight] {model_args_script} not found; raw-mode conversion "
-            "and training source MODEL_ARGS from that file."
+            f"[lora-preflight] {model_args_script} not found; raw-mode conversion and training source MODEL_ARGS from that file."
         )
         model_args_script = None
 
@@ -403,8 +395,6 @@ def preflight_native_lora(
     )
     if strict:
         assert report.convertible, (
-            f"[lora-preflight] no mbridge bridge is registered for model_type {model_type!r}: "
-            "convert_hf_to_torch_dist cannot build the raw-mode torch_dist base. Add a bridge under "
-            "miles_plugins/mbridge/ (see kimi_k25.py for the multimodal-shell pattern)."
+            f"[lora-preflight] no mbridge bridge is registered for model_type {model_type!r}: convert_hf_to_torch_dist cannot build the raw-mode torch_dist base. Add a bridge under miles_plugins/mbridge/ (see kimi_k25.py for the multimodal-shell pattern)."
         )
     return report
