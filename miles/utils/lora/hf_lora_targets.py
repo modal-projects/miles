@@ -470,9 +470,9 @@ def exclude_hf_lora_targets(targets: list[str], exclusions: list[str]) -> list[s
 def expand_hf_lora_targets(targets: list[str], layout: HfLoraTargets) -> list[str]:
     available = layout.attention + layout.mlp + layout.unembed
     for target in targets:
-        assert any(matches_lora_target(module, target) for module in available), (
-            f"LoRA target {target!r} is not an HF target of this model"
-        )
+        assert any(
+            matches_lora_target(module, target) for module in available
+        ), f"LoRA target {target!r} is not an HF target of this model"
     return [module for module in available if any(matches_lora_target(module, target) for target in targets)]
 
 
@@ -488,9 +488,10 @@ def gdn_in_proj_served_targets(modules: list[str], hf_targets: list[str], hf_blo
             leaves_by_block.setdefault(block, set()).add(leaf)
     for block, leaves in leaves_by_block.items():
         for group in GDN_IN_PROJ_SERVED_GROUPS:
-            assert leaves & group in (set(), group), (
-                f"GDN LoRA needs {sorted(group)} selected together in {block or hf_block} (got {sorted(leaves & group)}): SGLang serves the components only as a stacked group"
-            )
+            assert leaves & group in (
+                set(),
+                group,
+            ), f"GDN LoRA needs {sorted(group)} selected together in {block or hf_block} (got {sorted(leaves & group)}): SGLang serves the components only as a stacked group"
     gdn_modules = [module for module in modules if module.rpartition(".")[0].endswith(hf_block)]
     served = []
     for target in hf_targets:
