@@ -211,7 +211,7 @@ def init(
     if args.use_miles_ext_kernels:
         import miles_ext_kernels
 
-        miles_ext_kernels.configure(vars(args.backend))
+        miles_ext_kernels.configure(args.miles_ext_kernels_args)
 
     if args.dsa_attention_backend == "cake":
         from miles.kernels.attention.dsa.sparse_attention import set_dsa_attention_backend

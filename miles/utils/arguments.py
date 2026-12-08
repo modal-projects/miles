@@ -422,10 +422,12 @@ def parse_args_and_get_parser(
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
+    cake_arg_names = {action.dest for action in parser._actions if action.dest.startswith("cake_")}
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
         "raw_torchtitan": TorchtitanArgsNamespace(**backend_values) if backend == "torchtitan" else None,
+        "miles_ext_kernels_args": {name: vars(args)[name] for name in cake_arg_names if name in vars(args)},
         "sglang": sglang,
         "sglang_scaling": sglang_scaling,
         "sglang_model_routers": None,
@@ -443,10 +445,12 @@ def _validate_argument_ownership(
     sglang_arg_names = {
         action.dest for action in parser._actions if action.dest.startswith(("sglang_", "eval_sglang_"))
     }
+    cake_arg_names = {action.dest for action in parser._actions if action.dest.startswith("cake_")}
     owned_arg_names = (
         AllConfig.model_fields.keys()
         | training_backend_arg_names
         | sglang_arg_names
+        | cake_arg_names
         | RouterConfig.arg_names()
         | {"custom_config_path", "megatron_config"}
     )
