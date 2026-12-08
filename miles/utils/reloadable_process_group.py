@@ -75,6 +75,7 @@ def monkey_patch_torch_dist():
     dist.reduce_scatter_tensor = get_new_function(dist.reduce_scatter_tensor)
     dist.scatter = get_new_function(dist.scatter)
     dist.gather = get_new_function(dist.gather)
+    dist.gather_object = get_new_function(dist.gather_object)
     dist.barrier = get_new_function(dist.barrier)
     dist.send = get_new_function(dist.send)
     dist.recv = get_new_function(dist.recv)
