@@ -3,10 +3,11 @@ the same rounding points (the engine's bf16 stores), so train and rollout logpro
 """
 
 import math
+from functools import cache
 
 import torch
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import AuxRequest, create_block_mask
+from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 
 from miles.utils.mxfp8 import mxfp8_quantize
 from miles.utils.nvfp4 import FP4_E2M1_MAX, nvfp4_quantize_1d, nvfp4_weight_e4m3_max
@@ -149,6 +150,14 @@ def softcap_logits(logits: torch.Tensor, cap: float) -> torch.Tensor:
     return cap * torch.tanh(logits / cap)
 
 
+@cache
+def context_flex_compiled():
+    # Timing every backward tile at full context length makes cold starts impractical.
+    torch._dynamo.config.cache_size_limit = 1024
+    torch._dynamo.config.accumulated_cache_size_limit = 1024
+    return torch.compile(flex_attention, dynamic=True, options={"max_autotune": False})
+
+
 def relative_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -205,7 +214,8 @@ def relative_attention(
             _compile=query_indices is not None,
         )
         block_mask_cache[key] = block_mask
-    out, aux = flex_compiled()(
+    attend = flex_compiled() if query_indices is None else context_flex_compiled()
+    out, aux = attend(
         q.permute(1, 0, 2).unsqueeze(0),
         k.permute(1, 0, 2).unsqueeze(0),
         v.permute(1, 0, 2).unsqueeze(0),

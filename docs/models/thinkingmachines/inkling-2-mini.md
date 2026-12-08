@@ -29,4 +29,6 @@ Packed-sequence boundaries still reset convolution history and block attention.
 Each rank keeps the full frozen model and its local token activations and logits.
 Context parallelism reduces the per-rank sequence memory while adding feature
 communication. Adapter projections run on local tokens, preserving per-slot
-routing. Small retains its CP=1 requirement.
+routing. The CP path uses PyTorch's hardware-default attention tiles to avoid
+benchmarking many full-length backward kernels at startup. Small retains its
+CP=1 requirement.
