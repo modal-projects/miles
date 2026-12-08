@@ -147,3 +147,24 @@ class TestDeepseekV32Alias:
             f"{type(cfg).__name__} not registered with AutoModelForCausalLM — "
             f"AutoModelForCausalLM.from_config(cfg) will raise ValueError."
         )
+
+
+@pytest.mark.parametrize("entry", ["miles", "autoconfig"])
+def test_mini_config_loads_nested_text_and_keeps_embeddings_untied(tmp_path, entry):
+    from transformers import AutoConfig
+
+    from miles.utils.hf_utils.config import load_hf_config, register_hf_config_aliases
+
+    text = {
+        "model_type": "inkling2_loop_text",
+        "hidden_size": 2304,
+        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64, "is_varloop": False},
+    }
+    _write_config_json(str(tmp_path), {"model_type": "inkling2_loop", "text_config": text})
+    register_hf_config_aliases()
+    loader = load_hf_config if entry == "miles" else AutoConfig.from_pretrained
+    config = loader(str(tmp_path))
+    assert config.model_type == "inkling2_loop"
+    assert config.text_config.hidden_size == 2304
+    assert config.text_config.loop_config == text["loop_config"]
+    assert config.tie_word_embeddings is False

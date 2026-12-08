@@ -5,6 +5,8 @@ from functools import cache
 from miles.backends.megatron_utils.misc_utils import strip_param_name_prefix
 
 GLOBAL_PARAM_NAMES = {
+    "decoder.loop_queries.queries": "model.llm.middle_cycle_cross_pass_queries",
+    "decoder.loop_queries.kv_queries": "model.llm.middle_cycle_cross_pass_kv_queries",
     "embedding.word_embeddings.weight": "model.llm.embed.weight",
     "embed_norm.weight": "model.llm.embed_norm.weight",
     "decoder.final_layernorm.weight": "model.llm.norm.weight",
@@ -35,6 +37,14 @@ LAYER_PARAM_NAMES = {
     "mlp.router.weight": "mlp.gate.weight",
     "mlp.router.expert_bias": "mlp.gate.bias",
 }
+
+LAYER_PARAM_NAMES.update(
+    {
+        f"controllers.{module}.{parameter}": f"controllers.{module}.{parameter}"
+        for module in ("attn", "k", "v", "mlp")
+        for parameter in ("down_weight", "gain_weight", "forget_weight")
+    }
+)
 
 # linear_q packs the Q-side projections in this order.
 LINEAR_Q_PARTS = ("wq_du", "wr_du", "gate_attn", "attn_sink_proj")

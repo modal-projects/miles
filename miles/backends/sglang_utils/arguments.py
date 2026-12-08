@@ -152,12 +152,15 @@ def validate_args(args):
         args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
+    enable_dp_attention = getattr(
+        args, "sglang_enable_dp_attention", False
+    )  # config-access-exempt: upstream SGLang omits the legacy flag
     if args.sglang_dp_size > 1:
-        assert args.sglang_enable_dp_attention
+        assert enable_dp_attention
 
     if sglang_attention_dp_enabled(
         attn_dp_size=args.sglang_attn_dp_size,
-        enable_dp_attention=args.sglang_enable_dp_attention,
+        enable_dp_attention=enable_dp_attention,
         dp_size=args.sglang_dp_size,
     ):
         args.router_dp_aware = True

@@ -24,6 +24,7 @@ from miles.backends.megatron_utils.lora.native.registry import (
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
+from miles_plugins.models.inkling2.loop import LoopConfig, MessageController, run_layer, run_loop
 
 
 class Linear(nn.Module):
@@ -36,8 +37,9 @@ class Linear(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, passes: int = 1) -> None:
         super().__init__()
+        self.passes = passes
         self.post_process = True
         self.layer = nn.Module()
         self.layer.layer_number = 1
@@ -51,11 +53,12 @@ class Model(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         attn = self.layer.self_attention
-        q, _ = attn.linear_q(x)
-        k, _ = attn.linear_k(x)
-        v, _ = attn.linear_v(x)
-        y, _ = attn.linear_proj(q[..., :4] + k + v)
-        return self.output_layer(y)[0]
+        for _ in range(self.passes):
+            q, _ = attn.linear_q(x)
+            k, _ = attn.linear_k(x)
+            v, _ = attn.linear_v(x)
+            x, _ = attn.linear_proj(q[..., :4] + k + v)
+        return self.output_layer(x)[0]
 
 
 def attach(model: Model, slots: int | None) -> Model:
@@ -72,9 +75,10 @@ def attach(model: Model, slots: int | None) -> Model:
     return model
 
 
-def test_inkling2_mixed_slots_match_independent_adapters_and_keep_sink_frozen() -> None:
+@pytest.mark.parametrize("passes", [1, 3])
+def test_inkling2_mixed_slots_match_independent_adapters_and_keep_sink_frozen(passes) -> None:
     torch.manual_seed(42)
-    base = Model().double()
+    base = Model(passes).double()
     multi = attach(deepcopy(base), 2)
     singles = [attach(deepcopy(base), None) for _ in range(2)]
     assert_every_adapter_slotted([multi])
@@ -124,8 +128,9 @@ def test_inkling2_mixed_slots_match_independent_adapters_and_keep_sink_frozen() 
     torch.testing.assert_close(multi(x)[counts[0] :], before[counts[0] :])
 
 
-def test_inkling2_native_targets_reject_experts() -> None:
-    config = {"model_type": "inkling2", "text_config": {"n_shared_experts": 0}}
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+def test_inkling2_native_targets_reject_experts(model_type) -> None:
+    config = {"model_type": model_type, "text_config": {"n_shared_experts": 0}}
     targets = resolve_hf_lora_targets(config, target_modules=["attn", "unembed"])
     options = dict(hf_modules=[], lora_type="canonical_lora", experts_shared_outer_loras=False)
     served = resolve_adapter_targets(config, targets, **options)
@@ -159,3 +164,60 @@ def test_inkling2_multi_lora_rejects_experts_at_startup(tmp_path) -> None:
     )
     with pytest.raises(AssertionError, match="attention and unembedding only"):
         validate_native_lora_args(args, [])
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_mini_loop_reuses_weights_and_backpropagates_through_previous_pass(recompute):
+    class Layer(nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(float(value)))
+            self.visits = 0
+
+        def forward(self, partial, *, context, packed_seq_params, loop_messages):
+            self.visits += 1
+            blocks = [] if context is None else list(context.unbind(-2))
+            message = 0 if loop_messages is None else sum(loop_messages[1])
+            return partial + self.weight + message, torch.stack([*blocks, partial], dim=-2)
+
+    layers = nn.ModuleList([Layer(i + 1) for i in range(4)])
+    x = torch.ones(2, 1, 1, requires_grad=True)
+    loop = LoopConfig(core_start=1, core_end=3, num_passes=2, gate_rank=1)
+    actual = run_loop(
+        layers,
+        x,
+        loop,
+        None,
+        lambda layer, partial, blocks, messages: run_layer(layer, partial, blocks, messages, None, recompute),
+    )
+    # First core pass: 4 -> 7. Both second-pass layers read that same [4, 7] bank.
+    torch.testing.assert_close(actual, torch.full_like(actual, 33))
+    assert [layer.visits for layer in layers] == [1, 2, 2, 1]
+    actual.sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 5))
+    assert [layer.weight.grad.item() for layer in layers] == [10, 10, 6, 2]
+
+
+def test_mini_controller_matches_explicit_bf16_gate_math():
+    torch.manual_seed(42)
+    controller = MessageController(hidden=8, rank=2)
+    with torch.no_grad():
+        for parameter in controller.parameters():
+            parameter.normal_()
+    destination, message = torch.randn(2, 3, 8), torch.randn(2, 3, 8)
+    normalized = [
+        value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6) for value in (destination, message)
+    ]
+    hidden = torch.cat(normalized, dim=-1).bfloat16() @ controller.down_weight.bfloat16().t()
+    gain = (hidden @ controller.gain_weight.bfloat16().t()).float().tanh()
+    forget = (hidden @ controller.forget_weight.bfloat16().t()).float().tanh()
+    expected = destination * (1 - forget) + message * gain
+    torch.testing.assert_close(controller(destination, message), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("field,value", [("is_varloop", True), ("num_passes", 0), ("core_start", -1)])
+def test_mini_refuses_unsupported_loop_config(field, value):
+    loop = dict(core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=False)
+    loop[field] = value
+    with pytest.raises(ValueError):
+        LoopConfig.from_text_config({"num_hidden_layers": 24, "loop_config": loop})

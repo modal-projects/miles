@@ -408,6 +408,9 @@ _HF_LORA_MODELS = {
 }
 
 
+_HF_LORA_MODELS["inkling2_loop"] = _HF_LORA_MODELS["inkling2"]
+
+
 def has_hf_lora_targets(hf_config: dict) -> bool:
     """Explicit --target-modules train any family; the adapter checkpoint and export need its layout."""
     return hf_config["model_type"] in _HF_LORA_MODELS
