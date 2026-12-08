@@ -140,9 +140,10 @@ def build_inkling2_config(text_cfg: dict, args) -> TransformerConfig:
         # Local and full-attention layers own different parameters, so layers are not stacked.
         hetereogenous_dist_checkpoint=True,
     )
-    assert config.context_parallel_size == 1, "Inkling2 supports CP=1"
     assert not config.sequence_parallel, "Inkling2 does not support sequence parallelism"
     config.inkling2 = Inkling2Config.from_text_config(text_cfg)
+    if config.inkling2.loop is None:
+        assert config.context_parallel_size == 1, "Inkling2 Small supports CP=1"
     return config
 
 

@@ -3,10 +3,11 @@ the same rounding points (the engine's bf16 stores), so train and rollout logpro
 """
 
 import math
+from functools import cache
 
 import torch
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import AuxRequest, create_block_mask
+from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 
 from miles.utils.mxfp8 import mxfp8_quantize
 from miles.utils.nvfp4 import FP4_E2M1_MAX, nvfp4_quantize_1d, nvfp4_weight_e4m3_max
@@ -149,6 +150,14 @@ def softcap_logits(logits: torch.Tensor, cap: float) -> torch.Tensor:
     return cap * torch.tanh(logits / cap)
 
 
+@cache
+def context_flex_compiled():
+    # Timing every backward tile at full context length makes cold starts impractical.
+    torch._dynamo.config.cache_size_limit = 1024
+    torch._dynamo.config.accumulated_cache_size_limit = 1024
+    return torch.compile(flex_attention, dynamic=True, options={"max_autotune": False})
+
+
 def relative_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -158,15 +167,17 @@ def relative_attention(
     *,
     window: int | None,
     block_mask_cache: dict,
+    query_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal GQA attention with a learned relative bias, returning (out, lse).
 
-    q: [T, heads, dim]; k, v: [T, kv_heads, dim]; rel_logits: [T, heads, extent] where
+    q: [local T, heads, dim]; k, v: [global T, kv_heads, dim]; rel_logits: [local T, heads, extent] where
     ``rel_logits[i, h, d]`` is added for key distance ``d = i - j < extent``. ``window``
     keeps keys with ``i - j <= window`` (local layers); None is full causal attention.
+    query_indices maps local queries into the global packed stream under CP.
     Packed sequences never attend across boundaries. lse is the natural-log normalizer.
     """
-    total = q.shape[0]
+    total, key_total = q.shape[0], k.shape[0]
     extent = rel_logits.shape[-1]
     segment = torch.repeat_interleave(
         torch.arange(len(seqlens), device=q.device), torch.tensor(seqlens, device=q.device)
@@ -174,23 +185,37 @@ def relative_attention(
     bias = rel_logits.permute(1, 0, 2).float().contiguous()
 
     def score_mod(score, b, h, q_idx, kv_idx):
-        distance = q_idx - kv_idx
+        query = q_idx if query_indices is None else query_indices[q_idx]
+        distance = query - kv_idx
         rel = bias[h, q_idx, torch.clamp(distance, 0, extent - 1)]
         return torch.where(distance < extent, score + rel, score)
 
+    # Keep mask captures independent of score captures across checkpoint cache hits.
+    mask_queries = None if query_indices is None else query_indices.clone()
+
     def mask_mod(b, h, q_idx, kv_idx):
-        keep = (q_idx >= kv_idx) & (segment[q_idx] == segment[kv_idx])
+        query = q_idx if mask_queries is None else mask_queries[q_idx]
+        keep = (query >= kv_idx) & (segment[query] == segment[kv_idx])
         if window is not None:
-            keep = keep & (q_idx - kv_idx <= window)
+            keep = keep & (query - kv_idx <= window)
         return keep
 
     key = (tuple(seqlens), window)
     block_mask = block_mask_cache.get(key)
     if block_mask is None:
         block_mask_cache.clear()
-        block_mask = create_block_mask(mask_mod, B=None, H=None, Q_LEN=total, KV_LEN=total, device=q.device)
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=total,
+            KV_LEN=key_total,
+            device=q.device,
+            _compile=query_indices is not None,
+        )
         block_mask_cache[key] = block_mask
-    out, aux = flex_compiled()(
+    attend = flex_compiled() if query_indices is None else context_flex_compiled()
+    out, aux = attend(
         q.permute(1, 0, 2).unsqueeze(0),
         k.permute(1, 0, 2).unsqueeze(0),
         v.permute(1, 0, 2).unsqueeze(0),
