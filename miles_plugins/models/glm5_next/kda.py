@@ -32,6 +32,7 @@ class Glm5NextKDA(nn.Module):
         conv_kernel_size: int,
         gate_lower_bound: float,
         rms_norm_eps: float,
+        backend: str = "fla",
     ):
         super().__init__()
         if ShortConvolution is None or chunk_kda is None:
@@ -42,6 +43,7 @@ class Glm5NextKDA(nn.Module):
         self.projection_size = num_heads * head_dim
         self.conv_kernel_size = conv_kernel_size
         self.gate_lower_bound = gate_lower_bound
+        self.backend = backend
 
         self.q_proj = nn.Linear(hidden_size, self.projection_size, bias=False)
         self.k_proj = nn.Linear(hidden_size, self.projection_size, bias=False)
@@ -105,6 +107,18 @@ class Glm5NextKDA(nn.Module):
                 cu_seqlens=cp_context.cu_seqlens,
                 cp_context=cp_context,
             )
+        elif self.backend == "cake":
+            from miles_ext_kernels.cake.kda import chunk_kda as cake_chunk_kda
+
+            core_attn_out = cake_chunk_kda(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                cu_seqlens,
+                use_qk_l2norm_in_kernel=True,
+            )
         else:
             core_attn_out, _ = chunk_kda(
                 query,
@@ -155,6 +169,7 @@ class Glm5NextKDAAttention(HuggingfaceAttention):
             conv_kernel_size=text_config.linear_conv_kernel_dim,
             gate_lower_bound=text_config.linear_lower_bound,
             rms_norm_eps=text_config.rms_norm_eps,
+            backend=args.linear_attention_backend,
         )
 
     def hf_forward(self, hidden_states, packed_seq_params):

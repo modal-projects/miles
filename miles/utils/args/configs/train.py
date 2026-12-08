@@ -17,11 +17,12 @@ class TrainConfig(BaseConfig):
     linear_attention_backend: A[
         str,
         Arg(
-            choices=["fla", "flashqla"],
+            choices=["fla", "flashqla", "cake"],
             help=(
-                "Backend for Qwen GDN linear-attention layers. "
+                "Backend for GDN/KDA linear-attention layers. "
                 "'fla' (flash-linear-attention) is portable and runs on any supported GPU. "
-                "'flashqla' (FlashQLA) requires NVIDIA SM90 (Hopper) or newer, CUDA 12.8+, and PyTorch 2.8+."
+                "'flashqla' (FlashQLA) requires NVIDIA SM90 (Hopper) or newer, CUDA 12.8+, and PyTorch 2.8+. "
+                "'cake' uses miles-ext-kernels Blackwell Cake kernels (requires --use-miles-ext-kernels)."
             ),
         ),
     ] = "fla"
@@ -111,14 +112,12 @@ class TrainConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["megatron", "tilelang"],
+            choices=["megatron", "tilelang", "cake"],
             help=(
-                "DSA sparse-MLA kernel backend for GLM (glm_moe_dsa) under --megatron-to-hf-mode bridge. "
+                "DSA sparse-MLA kernel backend for GLM (glm_moe_dsa) and DSA models. "
                 "'tilelang' (default) uses the fused TileLang kernels (SparseMLA + lighting_indexer, vendored from slime) for "
                 "rollout<->train numerical parity; 'megatron' uses the portable unfused megatron-core "
-                "kernels. 'tilelang' requires --qkv-format thd and the optional tilelang dep, and is "
-                "training/forward-only (no KV cache, cannot serve inference). Both support GLM-5.1 and "
-                "GLM-5.2, full or LoRA. No effect on non-DSA models or the 'raw' path."
+                "kernels; 'cake' uses miles-ext-kernels Blackwell Cake DSA kernels (requires --use-miles-ext-kernels)."
             ),
         ),
     ] = "tilelang"

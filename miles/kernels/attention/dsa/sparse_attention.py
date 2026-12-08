@@ -252,6 +252,14 @@ class _SparseAttention(torch.autograd.Function):
         return dq, dkv, None, d_sink, None, None, None
 
 
+_DSA_ATTENTION_BACKEND: str = "tilelang"
+
+
+def set_dsa_attention_backend(backend: str) -> None:
+    global _DSA_ATTENTION_BACKEND
+    _DSA_ATTENTION_BACKEND = backend
+
+
 def sparse_attention(
     q,
     kv,
@@ -265,6 +273,18 @@ def sparse_attention(
     ``config`` defaults to the measured row for this arch and shape."""
     if d_v is None:
         d_v = q.shape[-1]
+    if _DSA_ATTENTION_BACKEND == "cake" and kv.ndim == 4 and kv.shape[2] == 1 and d_v == 512:
+        from miles_ext_kernels.cake.dsa import sparse_attention as cake_sparse_attention
+
+        return cake_sparse_attention(
+            q,
+            kv.squeeze(2),
+            indices.squeeze(2),
+            sm_scale=sm_scale,
+            attn_sink=attn_sink,
+            layout="bshd",
+            d_v=d_v,
+        )
     if config is None:
         config = _default_config(q, kv, indices.shape[-1], d_v)
     return _SparseAttention.apply(q, kv, indices, attn_sink, sm_scale, d_v, config)
