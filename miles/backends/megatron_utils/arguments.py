@@ -19,11 +19,18 @@ def set_default_megatron_args(args):
             "--true-on-policy-mode is not supported on the megatron backend with this Megatron "
             "version; support lands in a follow-up PR. Use --train-backend fsdp for true-on-policy."
         )
-    # Muon currently owns its sharding path, and Megatron's distributed optimizer
-    # only supports Adam-family optimizers.
-    args.use_distributed_optimizer = (
-        args.optimizer is None or args.optimizer.lower() == "adam"
-    ) and not args.debug_disable_optimizer
+    # Default to Megatron's distributed optimizer for Adam; for Muon, respect
+    # `--use-distributed-optimizer` (and legacy `dist_muon`) so Megatron 0.22+'s
+    # LayerWise distributed optimizer + Muon state offload work as intended.
+    opt_name = (args.optimizer or "adam").lower()
+    if opt_name == "adam":
+        args.use_distributed_optimizer = not args.debug_disable_optimizer
+    elif opt_name in ("muon", "dist_muon"):
+        args.use_distributed_optimizer = (
+            bool(args.use_distributed_optimizer or opt_name == "dist_muon") and not args.debug_disable_optimizer
+        )
+    else:
+        args.use_distributed_optimizer = False
     # Multi-LoRA: per-slot LayerWise optimizers require plain DDP all-reduce.
     if args.multi_lora_n_adapters > 0:
         args.use_distributed_optimizer = False

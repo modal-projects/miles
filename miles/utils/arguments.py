@@ -979,11 +979,6 @@ def _validate_fused_lm_head_args(args) -> None:
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:
         raise ValueError("--log-probs-backend fused_lm_head does not support multi-LoRA (--multi-lora-n-adapters)")
-    # Megatron runs the combined 1F1B schedule only with this overlap, and that schedule takes no output_processor
-    if args.overlap_moe_expert_parallel_comm:
-        raise ValueError(
-            "--log-probs-backend fused_lm_head does not support --overlap-moe-expert-parallel-comm (combined 1F1B)"
-        )
     # Megatron stashes the output layer's input on each call; the tiles' checkpoint replay stashes it twice per gradient
     if args.defer_embedding_wgrad_compute:
         raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
