@@ -208,6 +208,16 @@ def init(
             tp_comm_overlap_cfg=args.backend.tp_comm_overlap_cfg,
         )
 
+    if args.use_miles_ext_kernels:
+        import miles_ext_kernels
+
+        miles_ext_kernels.configure(vars(args.backend))
+
+    if args.dsa_attention_backend == "cake":
+        from miles.kernels.attention.dsa.sparse_attention import set_dsa_attention_backend
+
+        set_dsa_attention_backend("cake")
+
     if (x := args.custom_megatron_init_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
         from miles.utils.function_registry import load_function
