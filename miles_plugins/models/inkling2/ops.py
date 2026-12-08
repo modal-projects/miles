@@ -168,6 +168,7 @@ def relative_attention(
     window: int | None,
     block_mask_cache: dict,
     query_indices: torch.Tensor | None = None,
+    autotune: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal GQA attention with a learned relative bias, returning (out, lse).
 
@@ -211,10 +212,10 @@ def relative_attention(
             Q_LEN=total,
             KV_LEN=key_total,
             device=q.device,
-            _compile=query_indices is not None,
+            _compile=query_indices is not None or not autotune,
         )
         block_mask_cache[key] = block_mask
-    attend = flex_compiled() if query_indices is None else context_flex_compiled()
+    attend = flex_compiled() if query_indices is None and autotune else context_flex_compiled()
     out, aux = attend(
         q.permute(1, 0, 2).unsqueeze(0),
         k.permute(1, 0, 2).unsqueeze(0),

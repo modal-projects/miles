@@ -550,12 +550,15 @@ def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter | Nativ
 
 
 def build_adapter(
-    build: Callable[[], PhasedLoRAAdapter], context: AttachContext
+    build: Callable[[], PhasedLoRAAdapter],
+    context: AttachContext,
+    *,
+    multi_adapter_type: type[NativeMultiLoRAAdapter] | None = None,
 ) -> PhasedLoRAAdapter | NativeMultiLoRAAdapter:
     """One adapter for single LoRA; for multi-LoRA, ``context.lora.num_slots`` of them behind token routing."""
     if context.lora.num_slots is None:
         return build()
-    return NativeMultiLoRAAdapter([build() for _ in range(context.lora.num_slots)], context)
+    return (multi_adapter_type or NativeMultiLoRAAdapter)([build() for _ in range(context.lora.num_slots)], context)
 
 
 class NativeMultiLoRAAdapter(nn.Module):

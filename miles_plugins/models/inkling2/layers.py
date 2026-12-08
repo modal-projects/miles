@@ -212,6 +212,7 @@ class Inkling2Attention(MegatronModule):
             window=self.window,
             block_mask_cache=self._block_masks,
             query_indices=layout.indices if layout is not None else None,
+            autotune=not self.inkling2.long_context,
         )
         out = out.float() * torch.sigmoid(gate.view(total, self.num_heads, self.head_dim).float())
         out = out * torch.sigmoid(lse - sink.float()).unsqueeze(-1)
