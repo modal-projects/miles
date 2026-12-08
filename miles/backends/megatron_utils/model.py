@@ -160,6 +160,61 @@ def _is_muon_optimizer(optimizer: str | None) -> bool:
     return optimizer is not None and "muon" in optimizer.lower()
 
 
+def _get_active_gtp_run_config():
+    """Return the Megatron run config if GTP weight rematerialization is active, else None."""
+    from megatron.training import global_vars
+
+    if "is_run_config_initialized" not in vars(global_vars) or not global_vars.is_run_config_initialized():
+        return None
+    cfg = global_vars.get_run_config()
+    if cfg is None:
+        return None
+    from megatron.training.utils import is_gtp_remat_active
+
+    if not is_gtp_remat_active(cfg.model.transformer):
+        return None
+    return cfg
+
+
+def _prepare_gtp_remat_before_model_init(cfg) -> None:
+    from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+    from megatron.core.tensor_parallel.gtp_api import configure_gtp_remat_from_recipe, register_gtp_symm_pool
+
+    transformer_cfg = cfg.model.transformer
+    configure_gtp_remat_from_recipe(
+        fp4=transformer_cfg.fp4 is not None,
+        fp8_recipe=transformer_cfg.fp8_recipe,
+        fp8=transformer_cfg.fp8 is not None,
+        calculate_per_token_loss=transformer_cfg.calculate_per_token_loss,
+        reduce_scatter_with_fp32_accumulation=cfg.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation,
+    )
+    if transformer_cfg.gtp_remat_nccl_ub or transformer_cfg.gtp_expert_remat_nccl_ub:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        if transformer_cfg.gtp_remat_nccl_ub:
+            register_gtp_symm_pool(
+                resolve_gtp_remat_group(pg_collection, is_expert=False),
+                collectives=transformer_cfg.gtp_remat_nccl_ub,
+            )
+        if transformer_cfg.gtp_expert_remat_nccl_ub:
+            register_gtp_symm_pool(
+                resolve_gtp_remat_group(pg_collection, is_expert=True),
+                collectives=transformer_cfg.gtp_expert_remat_nccl_ub,
+            )
+
+
+def _finalize_gtp_remat_after_model_init(cfg, model: Sequence[DDP]) -> None:
+    from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains, move_gtp_weights_to_symm_pool
+
+    transformer_cfg = cfg.model.transformer
+    move_gtp_weights_to_symm_pool(model)
+    classify_gtp_remat_chains(
+        model,
+        cuda_graph_modules=transformer_cfg.cuda_graph_modules,
+        moe_shared_expert_overlap=transformer_cfg.moe_shared_expert_overlap,
+        cuda_graph_impl=transformer_cfg.cuda_graph_impl,
+    )
+
+
 def setup_model_and_optimizer(
     args: TrainerConfig,
     role: str = "actor",
@@ -181,6 +236,10 @@ def setup_model_and_optimizer(
     assert isinstance(args, TrainerConfig)
     assert not args.backend.moe_use_upcycling
 
+    gtp_cfg = _get_active_gtp_run_config()
+    if gtp_cfg is not None:
+        _prepare_gtp_remat_before_model_init(gtp_cfg)
+
     lora_attached = is_multi_lora_enabled(args) or (is_lora_enabled(args) and role == "actor")
     # Multi-LoRA and single-LoRA (actor, bridge) both build via the bridge helper,
     # which picks the adapter type internally.
@@ -195,6 +254,8 @@ def setup_model_and_optimizer(
                 patch_param_grad_buffer_for_colocate_mode_lora()
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
+    if gtp_cfg is not None:
+        _finalize_gtp_remat_after_model_init(gtp_cfg, model)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
 
