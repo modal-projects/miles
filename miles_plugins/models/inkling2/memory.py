@@ -10,11 +10,37 @@ from torch.autograd.function import once_differentiable
 def offload_saved_tensors(forward):
     @wraps(forward)
     def wrapped(self, *args, **kwargs):
-        saved = torch.autograd.graph.save_on_cpu() if self.config.inkling2.long_context else nullcontext()
+        if self.config.inkling2.long_context:
+            offloader = _ActivationOffloader(self.parameters())
+            saved = torch.autograd.graph.saved_tensors_hooks(offloader.pack, offloader.unpack)
+        else:
+            saved = nullcontext()
         with saved:
             return forward(self, *args, **kwargs)
 
     return wrapped
+
+
+class _ActivationOffloader:
+    def __init__(self, parameters):
+        self.parameter_storages = {(p.device, p.untyped_storage().data_ptr()) for p in parameters}
+
+    def pack(self, tensor):
+        value = tensor.detach()
+        if (value.device, value.untyped_storage().data_ptr()) in self.parameter_storages:
+            return value
+        return value.device, value.cpu()
+
+    @staticmethod
+    def unpack(saved):
+        if isinstance(saved, torch.Tensor):
+            return saved
+        device, tensor = saved
+        return tensor.to(device)
+
+
+def residual_context(blocks, previous, *, updated):
+    return torch.stack(blocks, dim=-2) if updated or previous is None else previous
 
 
 def offloaded_softcap_logits(logits, cap, vocab_start, vocab_size, chunk_rows=1024):

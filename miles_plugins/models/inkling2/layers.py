@@ -24,7 +24,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.replay_base import routing_replay_manager
 from miles_plugins.models.inkling2.context_parallel import ContextLayout
 from miles_plugins.models.inkling2.loop import MessageController
-from miles_plugins.models.inkling2.memory import offload_saved_tensors
+from miles_plugins.models.inkling2.memory import offload_saved_tensors, residual_context
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
     attn_res_partial,
@@ -392,10 +392,9 @@ class Inkling2TransformerLayer(TransformerLayer):
         else:
             partial = (partial.float() + attention.float() + mlp_output.float()).to(partial.dtype)
         if self.layer_number == self.config.num_layers:
-            (output,) = attn_res_mix(
+            (partial,) = attn_res_mix(
                 [*blocks, partial],
                 self.output_query.view(1, -1),
                 normalize_values=self.inkling2.attn_res_normalize_values,
             )
-            return output, torch.stack(blocks, dim=-2)
-        return partial, torch.stack(blocks, dim=-2)
+        return partial, residual_context(blocks, context, updated=is_boundary or not self.inkling2.long_context)
