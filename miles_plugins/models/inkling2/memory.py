@@ -1,7 +1,20 @@
-"""In-place output scaling with CPU-saved logits and bounded backward temporaries."""
+"""CPU-saved layer activations and bounded output memory for long-context training."""
+
+from contextlib import nullcontext
+from functools import wraps
 
 import torch
 from torch.autograd.function import once_differentiable
+
+
+def offload_saved_tensors(forward):
+    @wraps(forward)
+    def wrapped(self, *args, **kwargs):
+        saved = torch.autograd.graph.save_on_cpu() if self.config.inkling2.long_context else nullcontext()
+        with saved:
+            return forward(self, *args, **kwargs)
+
+    return wrapped
 
 
 def offloaded_softcap_logits(logits, cap, vocab_start, vocab_size, chunk_rows=1024):

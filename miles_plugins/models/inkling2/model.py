@@ -3,7 +3,6 @@ plus provider that miles' custom-model-provider path loads."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -34,8 +33,8 @@ from miles_plugins.models.inkling2.layers import (
     Inkling2RowParallelGroupedLinear,
     Inkling2TransformerLayer,
 )
-from miles_plugins.models.inkling2.logits import offloaded_softcap_logits
 from miles_plugins.models.inkling2.loop import LoopConfig, LoopQueries, run_layer, run_loop
+from miles_plugins.models.inkling2.memory import offload_saved_tensors, offloaded_softcap_logits
 from miles_plugins.models.inkling2.ops import softcap_logits
 
 if TYPE_CHECKING:
@@ -236,6 +235,7 @@ class Inkling2GPTModel(GPTModel):
             decoder_input = self.embed_norm(self.embedding(input_ids=input_ids, position_ids=position_ids))
         return super()._preprocess(input_ids, position_ids, decoder_input, *args, **kwargs)
 
+    @offload_saved_tensors
     def forward(
         self,
         *args,
@@ -249,9 +249,7 @@ class Inkling2GPTModel(GPTModel):
             kwargs["decoder_input"] = self._embed_with_images(
                 kwargs["input_ids"], kwargs["position_ids"], mm_vision_patches, mm_vision_grid_thw, mm_vision_positions
             )
-        saved_tensors = torch.autograd.graph.save_on_cpu() if self.config.inkling2.long_context else nullcontext()
-        with saved_tensors:
-            return super().forward(*args, **kwargs)
+        return super().forward(*args, **kwargs)
 
     def _embed_with_images(self, input_ids, position_ids, patches, grid_thw, positions):
         assert (

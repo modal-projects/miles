@@ -24,6 +24,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.replay_base import routing_replay_manager
 from miles_plugins.models.inkling2.context_parallel import ContextLayout
 from miles_plugins.models.inkling2.loop import MessageController
+from miles_plugins.models.inkling2.memory import offload_saved_tensors
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
     attn_res_partial,
@@ -359,6 +360,7 @@ class Inkling2TransformerLayer(TransformerLayer):
             mixed = self.controllers["mlp"](mixed, queries(bank, index, "mlp"))
         return self.pre_mlp_layernorm(mixed)
 
+    @offload_saved_tensors
     def forward(
         self, hidden_states, attention_mask=None, context=None, packed_seq_params=None, loop_messages=None, **kwargs
     ):

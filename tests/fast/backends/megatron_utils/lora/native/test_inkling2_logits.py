@@ -1,9 +1,12 @@
 """Long-context output scaling preserves logprobs and first-order gradients."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
-from miles_plugins.models.inkling2.logits import offloaded_softcap_logits
+from miles_plugins.models.inkling2.memory import offload_saved_tensors, offloaded_softcap_logits
 
 
 @pytest.mark.parametrize("vocab_start,vocab_size", [(0, 13), (8, 13), (16, 13)])
@@ -35,3 +38,24 @@ def test_offloaded_logits_without_autograd():
     expected[:, 9:] = torch.finfo(source.dtype).min
     actual = offloaded_softcap_logits(source, 30.0, 0, 9, chunk_rows=2)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_offloaded_layer_preserves_checkpoint_recomputation_gradients():
+    class Layer(torch.nn.Module):
+        def __init__(self, enabled):
+            super().__init__()
+            self.config = SimpleNamespace(inkling2=SimpleNamespace(long_context=enabled))
+            self.weight = torch.nn.Parameter(torch.randn(11, 11, dtype=torch.float64))
+
+        @offload_saved_tensors
+        def forward(self, value):
+            return torch.tanh(value @ self.weight).square()
+
+    reference, actual = Layer(False), Layer(True)
+    actual.load_state_dict(reference.state_dict())
+    x = torch.randn(7, 11, dtype=torch.float64, requires_grad=True)
+    y = x.detach().clone().requires_grad_()
+    checkpoint(reference, x, use_reentrant=True).sum().backward()
+    checkpoint(actual, y, use_reentrant=True).sum().backward()
+    torch.testing.assert_close(y.grad, x.grad, rtol=0, atol=0)
+    torch.testing.assert_close(actual.weight.grad, reference.weight.grad, rtol=0, atol=0)
