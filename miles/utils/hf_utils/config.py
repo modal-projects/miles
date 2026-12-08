@@ -47,7 +47,10 @@ def _normalize_deepseek_v41_kwargs(kwargs: dict) -> dict:
 
 
 def _normalize_inkling2_mini_kwargs(kwargs: dict) -> dict:
-    return {"tie_word_embeddings": False, **kwargs}
+    kwargs = {"tie_word_embeddings": False, **kwargs}
+    if isinstance(text := kwargs.get("text_config"), dict):
+        kwargs["text_config"] = PretrainedConfig.from_dict(text)
+    return kwargs
 
 
 _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
