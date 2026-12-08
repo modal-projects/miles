@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch import nn
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
@@ -23,7 +26,9 @@ from miles.backends.megatron_utils.lora.native.registry import (
     validate_native_lora_args,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
+from miles.backends.training_utils.data.context_parallel import slice_with_cp
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
+from miles_plugins.models.inkling2.context_parallel import ContextLayout
 from miles_plugins.models.inkling2.loop import LoopConfig, MessageController, run_layer, run_loop
 
 
@@ -221,3 +226,54 @@ def test_mini_refuses_unsupported_loop_config(field, value):
     loop[field] = value
     with pytest.raises(ValueError):
         LoopConfig.from_text_config({"num_hidden_layers": 24, "loop_config": loop})
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_context_layout_matches_the_batch_builders_packed_zigzag(size):
+
+    lengths = [4 * size, 6 * size, 2 * size]
+    full = torch.arange(sum(lengths) * 3).reshape(-1, 3).double()
+    layouts = [ContextLayout.build(lengths, rank, size, full.device) for rank in range(size)]
+    shards = [layout.local(full) for layout in layouts]
+    torch.testing.assert_close(torch.cat(shards).index_select(0, layouts[0].restore_order), full)
+    for rank, layout in enumerate(layouts):
+        state = SimpleNamespace(cp=SimpleNamespace(rank=rank, size=size))
+        expected = torch.cat([slice_with_cp(piece, 0, parallel_state=state) for piece in full.split(lengths)])
+        torch.testing.assert_close(layout.local(full), expected)
+
+
+@pytest.mark.parametrize("lengths,size", [([7], 2), ([8, 0], 2), ([16], 0)])
+def test_context_layout_rejects_unrepresentable_packed_boundaries(lengths, size):
+
+    with pytest.raises(ValueError):
+        ContextLayout.build(lengths, 0, size, torch.device("cpu"))
+
+
+def _context_gather_gradient_worker(rank: int, init_file: str):
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+        layout = ContextLayout.build([8, 12], rank, 2, torch.device("cpu"))
+        reference = torch.arange(60, dtype=torch.float64).reshape(20, 3).requires_grad_()
+        local = layout.local(reference.detach()).clone().requires_grad_()
+        starts = torch.ones(20, 1, dtype=torch.float64)
+        starts[[0, 8]] = 0
+
+        def convolve(values):
+            shifted = torch.nn.functional.pad(values, (0, 0, 1, 0))[:-1]
+            return values.sin() + shifted * starts * 0.7
+
+        expected = convolve(reference)
+        actual = layout.local(convolve(layout.gather(local, dist.group.WORLD)))
+        torch.testing.assert_close(actual, layout.local(expected), rtol=0, atol=0)
+        expected.square().sum().backward()
+        actual.square().sum().backward()
+        torch.testing.assert_close(local.grad, layout.local(reference.grad), rtol=1e-12, atol=1e-12)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_context_gather_routes_gradients_across_rank_and_sequence_boundaries(tmp_path):
+    mp.spawn(_context_gather_gradient_worker, args=(str(tmp_path / "cp-init"),), nprocs=2, join=True)

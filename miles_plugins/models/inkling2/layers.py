@@ -20,7 +20,9 @@ from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
+from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.replay_base import routing_replay_manager
+from miles_plugins.models.inkling2.context_parallel import ContextLayout
 from miles_plugins.models.inkling2.loop import MessageController
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
@@ -35,6 +37,34 @@ from miles_plugins.models.inkling2.ops import (
     short_conv,
 )
 from miles_plugins.models.inkling.ops import seqlens_from_packed
+
+
+def _context_layout(context_size: int, packed, total: int, device: torch.device) -> ContextLayout | None:
+    if context_size == 1:
+        return None
+    if packed is None or packed.qkv_format != "thd":
+        raise ValueError("Inkling2 Mini context parallelism requires packed THD inputs")
+    cp = get_parallel_state().cp
+    # Real batches carry host boundaries; standalone callers can supply PackedSeqParams.
+    boundaries = getattr(packed, "cu_seqlens_host", None)  # config-access-exempt: optional host copy
+    if boundaries is None:
+        boundaries = packed.cu_seqlens_q.tolist()
+    lengths = [end - start for start, end in zip(boundaries[:-1], boundaries[1:], strict=True)]
+    layout = ContextLayout.build(lengths, cp.rank, cp.size, device)
+    if layout.indices.numel() != total:
+        raise ValueError("packed boundaries do not cover this context shard")
+    return layout
+
+
+def _context_conv(values, positions, weight, layout, dynamic_weight=None, *, local=True):
+    if layout is None:
+        return short_conv(values, positions, weight, dynamic_weight=dynamic_weight)
+    group = get_parallel_state().cp.group
+    gathered = layout.gather(values, group)
+    if dynamic_weight is not None:
+        dynamic_weight = layout.gather(dynamic_weight, group)
+    output = short_conv(gathered, positions, weight, dynamic_weight=dynamic_weight)
+    return layout.local(output) if local else output
 
 
 class Inkling2RMSNorm(nn.Module):
@@ -126,18 +156,18 @@ class Inkling2Attention(MegatronModule):
             is_expert=False,
         )
 
-    def _kv(self, sources, positions):
+    def _kv(self, sources, positions, layout=None):
         k, _ = self.linear_k(sources[1])
         v, _ = self.linear_v(sources[2])
         if self.is_local:
-            k = short_conv(k, positions, _lag_major(self.k_sconv_weight))
-            v = short_conv(v, positions, _lag_major(self.v_sconv_weight))
+            k = _context_conv(k, positions, _lag_major(self.k_sconv_weight), layout, local=False)
+            v = _context_conv(v, positions, _lag_major(self.v_sconv_weight), layout, local=False)
         else:
             width = self.inkling2.sconv_kernel_size
             k_dynamic = F.linear(sources[1], self.k_sconv_weight_proj).view(-1, self.num_kv_heads, width)
             v_dynamic = F.linear(sources[2], self.v_sconv_weight_proj).view(-1, self.num_kv_heads, width)
-            k = short_conv(k, positions, self.k_sconv_static_w, dynamic_weight=k_dynamic)
-            v = short_conv(v, positions, self.v_sconv_static_w, dynamic_weight=v_dynamic)
+            k = _context_conv(k, positions, self.k_sconv_static_w, layout, dynamic_weight=k_dynamic, local=False)
+            v = _context_conv(v, positions, self.v_sconv_static_w, layout, dynamic_weight=v_dynamic, local=False)
         k = l2_clip(k.view(-1, self.num_kv_heads, self.head_dim), self.inkling2.qk_l2_clip_threshold)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
         if self.inkling2.use_value_norm_no_gamma:
@@ -148,15 +178,17 @@ class Inkling2Attention(MegatronModule):
         """sources: (q, k, v) normalized inputs, each [T, 1, hidden]; returns [T, 1, hidden]."""
         total = sources[0].shape[0]
         sources = tuple(s.view(total, -1) for s in sources)
-        seqlens = seqlens_from_packed(packed_seq_params, total)
+        layout = _context_layout(self.config.context_parallel_size, packed_seq_params, total, sources[0].device)
+        seqlens = list(layout.seqlens) if layout is not None else seqlens_from_packed(packed_seq_params, total)
         positions = positions_in_sequence(seqlens, sources[0].device)
+        query_positions = layout.local(positions) if layout is not None else positions
         projected, _ = self.linear_q(sources[0])
         q, r, gate, sink = projected.split(self.q_split, dim=-1)
-        k, v = self._kv(sources, positions)
+        k, v = self._kv(sources, positions, layout)
         tau = (
             None
             if self.is_local
-            else log_scaling_tau(positions, self.inkling2.log_scaling_n_floor, self.inkling2.log_scaling_alpha)
+            else log_scaling_tau(query_positions, self.inkling2.log_scaling_n_floor, self.inkling2.log_scaling_alpha)
         )
         q = l2_clip(
             q.view(total, self.num_heads, self.head_dim),
@@ -172,12 +204,21 @@ class Inkling2Attention(MegatronModule):
         )
         rel_logits = torch.einsum("thd,de->the", r, self.rel_proj)
         out, lse = relative_attention(
-            q, k, v, rel_logits, seqlens, window=self.window, block_mask_cache=self._block_masks
+            q,
+            k,
+            v,
+            rel_logits,
+            seqlens,
+            window=self.window,
+            block_mask_cache=self._block_masks,
+            query_indices=layout.indices if layout is not None else None,
         )
         out = out.float() * torch.sigmoid(gate.view(total, self.num_heads, self.head_dim).float())
         out = out * torch.sigmoid(lse - sink.float()).unsqueeze(-1)
         out, _ = self.linear_proj(out.to(sources[0].dtype).view(total, 1, -1))
-        return short_conv(out.view(total, -1), positions, _lag_major(self.attn_sconv_weight)).view(total, 1, -1)
+        return _context_conv(out.view(total, -1), positions, _lag_major(self.attn_sconv_weight), layout).view(
+            total, 1, -1
+        )
 
 
 class Inkling2Router(TopKRouter):
@@ -328,12 +369,18 @@ class Inkling2TransformerLayer(TransformerLayer):
         attention = self.self_attention(self._attention_input(partial, blocks, loop_messages), packed_seq_params)
         mlp_input = self._mlp_input(partial, blocks, attention, is_boundary, loop_messages)
         mlp_output, _ = self.mlp(mlp_input)
-        seqlens = seqlens_from_packed(packed_seq_params, mlp_output.shape[0])
+        layout = _context_layout(
+            self.config.context_parallel_size, packed_seq_params, mlp_output.shape[0], mlp_output.device
+        )
+        seqlens = (
+            list(layout.seqlens) if layout is not None else seqlens_from_packed(packed_seq_params, mlp_output.shape[0])
+        )
         positions = positions_in_sequence(seqlens, mlp_output.device)
-        mlp_output = short_conv(
-            mlp_output.to(partial.dtype).view(positions.shape[0], -1),
+        mlp_output = _context_conv(
+            mlp_output.to(partial.dtype).view(partial.shape[0], -1),
             positions,
             _lag_major(self.mlp_sconv_weight),
+            layout,
         ).view_as(partial)
 
         if is_boundary:
