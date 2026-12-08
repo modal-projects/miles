@@ -4,6 +4,7 @@ import dataclasses
 import gc
 import logging
 import math
+import os
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from functools import partial
@@ -271,18 +272,21 @@ def setup_model_and_optimizer(
 
 
 def enable_forward_pre_hook(model_chunks: Sequence[DDP]) -> None:
-    """Enable forward pre-hooks for provided DDP-wrapped model chunks.
+    """Enable forward pre-hooks for provided DDP-wrapped model chunks (idempotent).
 
     Args:
         model_chunks (Sequence[DDP]): Sequence of DDP modules to enable hooks on.
     """
     for model_chunk in model_chunks:
         assert isinstance(model_chunk, DDP)
+        handles = vars(model_chunk).get("remove_forward_pre_hook_handles")
+        if isinstance(handles, dict) and handles:
+            continue
         model_chunk.enable_forward_pre_hook()
 
 
 def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = True) -> None:
-    """Disable forward pre-hooks for provided DDP-wrapped model chunks.
+    """Disable forward pre-hooks for provided DDP-wrapped model chunks (idempotent).
 
     Args:
         model_chunks (Sequence[DDP]): Sequence of DDP modules to disable hooks on.
@@ -290,6 +294,9 @@ def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = Tru
     """
     for model_chunk in model_chunks:
         assert isinstance(model_chunk, DDP)
+        handles = vars(model_chunk).get("remove_forward_pre_hook_handles")
+        if isinstance(handles, dict) and not handles:
+            continue
         model_chunk.disable_forward_pre_hook(param_sync=param_sync)
 
 
@@ -765,10 +772,12 @@ def finalize_model_grads_with_empty_cache(
     *args, finalize=finalize_model_grads, chunked_offload_optimizer: MegatronOptimizer | None = None, **kwargs
 ):
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
-    device = torch.cuda.current_device()
-    free, total = torch.cuda.mem_get_info(device)
-    if free / total < 0.1:
-        clear_memory()
+    threshold = float(os.environ.get("MILES_FINALIZE_GRADS_EMPTY_CACHE_THRESHOLD", "0.1"))
+    if threshold > 0.0:
+        device = torch.cuda.current_device()
+        free, total = torch.cuda.mem_get_info(device)
+        if free / total < threshold:
+            clear_memory()
     if chunked_offload_optimizer is not None:
         chunked_offload_optimizer.prefetch_optimizer_state_for_gradient_finalization()
     from .lora.utils import reduce_marked_lora_grads
@@ -866,16 +875,20 @@ def train(
         gc.disable()
         gc.collect()
 
-    # Disable forward pre-hook to start training to ensure that errors in checkpoint loading
-    # or random initialization don't propagate to all ranks in first all-gather (which is a
-    # no-op if things work correctly).
+    # Disable forward pre-hook on the very first rollout's first step so errors in checkpoint
+    # loading or random initialization don't propagate in the first all-gather. On subsequent
+    # rollouts re-enable hooks (train() disables them on exit to sync params for weight updates).
     if should_disable_forward_pre_hook(args):
-        disable_forward_pre_hook(model, param_sync=False)
-        # Also remove param_sync_func temporarily so that sync calls made in
-        # `forward_backward_func` are no-ops.
-        param_sync_func = config.param_sync_func
-        config.param_sync_func = None
-        pre_hook_enabled = False
+        if rollout_id == 0:
+            disable_forward_pre_hook(model, param_sync=False)
+            # Also remove param_sync_func temporarily so that sync calls made in
+            # `forward_backward_func` are no-ops.
+            param_sync_func = config.param_sync_func
+            config.param_sync_func = None
+            pre_hook_enabled = False
+        else:
+            enable_forward_pre_hook(model)
+            pre_hook_enabled = True
 
     num_steps_per_rollout = len(num_microbatches)
     if parallel_state.indep_dp.size > 1:
@@ -899,7 +912,7 @@ def train(
             attempt=attempt,
         )
 
-        if step_id == 0:
+        if step_id == 0 and rollout_id == 0:
             # Enable forward pre-hook after training step has successfully run. All subsequent
             # forward passes will use the forward pre-hook / `param_sync_func` in
             # `forward_backward_func`.
