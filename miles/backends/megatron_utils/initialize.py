@@ -101,7 +101,6 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
         extra_kwargs.update(
             use_sharp=dist_cfg.use_sharp,
             sharp_enabled_group=dist_cfg.sharp_enabled_group,
-            create_separate_param_all_gather_groups=dist_cfg.create_separate_param_all_gather_groups,
             high_priority_stream_groups=dist_cfg.high_priority_stream_groups,
             gtp_remat_size=model_cfg.gtp_weight_remat_size,
             expert_gtp_remat_size=model_cfg.expert_gtp_weight_remat_size,
@@ -151,6 +150,28 @@ def init(
     if args.backend.enable_experimental:
         logger.info("Enable megatron experimental")
         set_experimental_flag(True)
+
+    # Mirror Megatron 0.22's env-gated Dynamo cache limit raise (prevents MoE-routing-driven
+    # fused ops like clamped_weighted_swiglu / native_h_post_bda from hitting default limit=8).
+    dynamo_lim = os.environ.get("DYNAMO_CACHE_SIZE_LIMIT")
+    if dynamo_lim:
+        import torch._dynamo
+
+        lim = int(dynamo_lim)
+        torch._dynamo.config.cache_size_limit = lim
+        torch._dynamo.config.accumulated_cache_size_limit = max(lim, torch._dynamo.config.accumulated_cache_size_limit)
+
+    # Install Megatron 0.22 Triton autotune hooks before any kernel runs.
+    try:
+        from megatron.core.utils import tuning
+        from megatron.training.initialize import _triton_autotune_config_from_args
+
+        tuning.install(
+            _triton_autotune_config_from_args(args.backend),
+            deterministic=cfg.model.transformer.deterministic_mode,
+        )
+    except ImportError:
+        pass
 
     # Pytorch distributed.
     _initialize_distributed(args)
