@@ -218,6 +218,11 @@ def init(
 
         set_dsa_attention_backend("cake")
 
+    if args.linear_attention_backend == "cake":
+        from miles_plugins.models.linear_attn import set_kda_attention_backend
+
+        set_kda_attention_backend("cake")
+
     if (x := args.custom_megatron_init_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
         from miles.utils.function_registry import load_function
