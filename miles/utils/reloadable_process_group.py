@@ -165,6 +165,14 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
     def name(self) -> str:
         return self.group.name()
 
+    @property
+    def group_name(self) -> str:
+        return self.group.group_name
+
+    @property
+    def group_desc(self) -> str:
+        return self.group.group_desc
+
     def shutdown(self) -> None:
         if self.group is not None:
             self.group.shutdown()
