@@ -130,6 +130,7 @@ class TrainConfig(BaseConfig):
             )
         ),
     ] = False
+    miles_ext_kernels_args: dict[str, Any] = {}
     extra_high_precision_layers_hf: A[
         list[str] | tuple[str, ...],
         Arg(
