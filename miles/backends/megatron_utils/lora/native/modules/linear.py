@@ -179,7 +179,13 @@ class NativeLoRAAdapter(nn.Module):
             ), f"native LoRA projection {projection.hf_leaf!r} has no complete A/B parameter pair"
 
     def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        return torch.add(out, delta, alpha=self.context.lora.scale)
+        scale = self.context.lora.scale
+        if delta.shape == out.shape and delta.dtype == out.dtype:
+            if not torch.is_grad_enabled() and out._base is None:
+                return out.add_(delta, alpha=scale)
+            if delta._base is None and not delta.is_leaf and delta.requires_grad:
+                return delta.mul_(scale).add_(out)
+        return torch.add(out, delta, alpha=scale)
 
     def exports(self) -> Iterator[ProjectionExport]:
         """Yield one public descriptor per logical projection; adapters owning an ``export_plan`` have none."""
