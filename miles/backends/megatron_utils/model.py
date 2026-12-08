@@ -363,7 +363,10 @@ def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = Tru
 
 def should_disable_forward_pre_hook(args: TrainerConfig) -> bool:
     """Block forward pre-hook for certain configurations."""
-    return args.backend.use_distributed_optimizer and args.backend.overlap_param_gather
+    return (
+        args.backend.use_distributed_optimizer
+        or bool(vars(args.backend).get("use_layer_wise_distributed_optimizer", False))
+    ) and args.backend.overlap_param_gather
 
 
 # ---------------------------------------------------------------------------
@@ -614,7 +617,6 @@ def run_forward_backward_pass(
         lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
         if return_schedule_plan:
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
-            assert lm_head is None, "--log-probs-backend fused_lm_head is not supported with combined 1f1b"
             assert not args.enable_witness, "Witness is not supported with combined 1f1b (build_schedule_plan)"
             output_tensor = model.build_schedule_plan(
                 input_ids=batch["tokens"],
@@ -623,7 +625,10 @@ def run_forward_backward_pass(
                 labels=None,
                 packed_seq_params=get_packed_seq_params(batch, args),
                 loss_mask=batch["input_loss_masks"],
+                **lm_head_kwargs,
             )
+            if lm_head is not None:
+                batch["lm_head"] = lm_head
         else:
             forward_kwargs = {
                 "input_ids": batch["tokens"],
@@ -786,6 +791,10 @@ def train_one_step(
     if not disable_optimizer and valid_step:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
+        if vars(args.backend).get("qk_clip", False):
+            from megatron.core.optimizer.qk_clip import clip_qk
+
+            clip_qk(model, log_max_only=False)
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
 
@@ -1083,7 +1092,9 @@ def save(
     hashes = None
     if args.ci_test and args.ci_save_model_hash:
         hashes = compute_model_hashes_by_layer(model)
+    restore_forward_pre_hook = False
     if should_disable_forward_pre_hook(args):
+        restore_forward_pre_hook = any(bool(vars(m).get("remove_forward_pre_hook_handles")) for m in model)
         disable_forward_pre_hook(model)
     if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
         optimizer.synchronize_optimizer_state_for_checkpoint()
@@ -1108,7 +1119,7 @@ def save(
 
     if hashes is not None:
         save_model_hashes(args, model, iteration, hashes)
-    if should_disable_forward_pre_hook(args):
+    if restore_forward_pre_hook:
         enable_forward_pre_hook(model)
 
 

@@ -1313,7 +1313,6 @@ def test_fused_lm_head_backend_rejects_what_it_does_not_cover(extra, message):
 @pytest.mark.parametrize(
     ("megatron_flag", "message"),
     [
-        ("overlap_moe_expert_parallel_comm", "does not support --overlap-moe-expert-parallel-comm"),
         ("defer_embedding_wgrad_compute", "does not support --defer-embedding-wgrad-compute"),
     ],
 )
@@ -1322,6 +1321,12 @@ def test_fused_lm_head_backend_rejects_megatron_schedules_it_breaks(megatron_fla
     setattr(args, megatron_flag, True)
     with pytest.raises(ValueError, match=message):
         validate_log_probs_backend_args(args)
+
+
+def test_fused_lm_head_backend_allows_combined_1f1b():
+    args = _fused_lm_head_args(["--train-backend", "megatron"])
+    args.overlap_moe_expert_parallel_comm = True
+    validate_log_probs_backend_args(args)
 
 
 @pytest.mark.parametrize(
