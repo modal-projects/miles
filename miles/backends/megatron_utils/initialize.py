@@ -12,7 +12,13 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
 from megatron.core.tensor_parallel.random import _get_all_rng_states, _set_all_rng_states
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
-from megatron.training.global_vars import _build_tokenizer, set_args, set_run_config
+from megatron.training.global_vars import (
+    _build_tokenizer,
+    get_run_config,
+    is_run_config_initialized,
+    set_args,
+    set_run_config,
+)
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
@@ -74,6 +80,37 @@ class RandomState:
 
 def _initialize_distributed(args, get_embedding_ranks=None, get_position_embedding_ranks=None):
     """Initialize torch.distributed and core model parallel."""
+    cfg = get_run_config() if is_run_config_initialized() else None
+    extra_kwargs: dict[str, Any] = {}
+    if cfg is not None:
+        model_cfg = cfg.model.transformer
+        dist_cfg = cfg.dist
+        ddp_cfg = cfg.ddp
+        if torch.cuda.is_available() and dist_cfg.bind_to_gpu_numa_node:
+            from megatron.training.initialize import _bind_to_device_numa_node
+
+            _bind_to_device_numa_node(torch.cuda.current_device(), args.backend.rank)
+        if model_cfg.gtp_weight_remat_size > 1 or model_cfg.expert_gtp_weight_remat_size > 1:
+            from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
+
+            assert HAVE_GTP, (
+                "GTP requires TransformerEngine >= 2.19. "
+                "Set both --tensor-parallel-num-weight-shards and "
+                "--expert-tensor-parallel-num-weight-shards to match TP/ETP to disable GTP."
+            )
+        extra_kwargs.update(
+            use_sharp=dist_cfg.use_sharp,
+            sharp_enabled_group=dist_cfg.sharp_enabled_group,
+            create_separate_param_all_gather_groups=dist_cfg.create_separate_param_all_gather_groups,
+            high_priority_stream_groups=dist_cfg.high_priority_stream_groups,
+            gtp_remat_size=model_cfg.gtp_weight_remat_size,
+            expert_gtp_remat_size=model_cfg.expert_gtp_weight_remat_size,
+            gtp_remat_num_sequence_shards=model_cfg.gtp_remat_num_sequence_shards,
+            dynamic_context_parallel=model_cfg.dynamic_context_parallel,
+            min_dynamic_context_parallel_size=model_cfg.min_dynamic_context_parallel_size,
+            expert_num_distributed_optimizer_instances=ddp_cfg.expert_num_distributed_optimizer_instances,
+        )
+
     # Set the tensor model-parallel, pipeline model-parallel, and
     # data-parallel communicators.
     mpu.initialize_model_parallel(
@@ -92,6 +129,7 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
         get_embedding_ranks=get_embedding_ranks,
         get_position_embedding_ranks=get_position_embedding_ranks,
         create_gloo_process_groups=args.backend.use_gloo_process_groups,
+        **extra_kwargs,
     )
 
 
