@@ -86,7 +86,9 @@ def _compute_vpp_fields() -> tuple[int, int | None]:
     if vpp_size_value is None or vpp_size_value <= 1:
         return 1, None
 
-    return vpp_size_value, get_args().pipeline_model_parallel_size
+    args = get_args()
+    group_size = vars(args).get("microbatch_group_size_per_vp_stage")
+    return vpp_size_value, (group_size if group_size is not None else args.pipeline_model_parallel_size)
 
 
 def verify_megatron_parallel_state(
