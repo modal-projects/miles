@@ -3,6 +3,7 @@ plus provider that miles' custom-model-provider path loads."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -248,7 +249,9 @@ class Inkling2GPTModel(GPTModel):
             kwargs["decoder_input"] = self._embed_with_images(
                 kwargs["input_ids"], kwargs["position_ids"], mm_vision_patches, mm_vision_grid_thw, mm_vision_positions
             )
-        return super().forward(*args, **kwargs)
+        saved_tensors = torch.autograd.graph.save_on_cpu() if self.config.inkling2.long_context else nullcontext()
+        with saved_tensors:
+            return super().forward(*args, **kwargs)
 
     def _embed_with_images(self, input_ids, position_ids, patches, grid_thw, positions):
         assert (
