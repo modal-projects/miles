@@ -6,6 +6,7 @@ import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import torch
 import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.modules.linear import (
@@ -47,13 +48,26 @@ def host_in_local(host_attr: str) -> DimFn:
     return resolve
 
 
+def unsharded_dim0(weight: torch.Tensor) -> int:
+    """Logical dim-0 size of a host weight, undoing Megatron 0.22 GTP/EGTP row sharding when active."""
+    gtp_size = getattr(
+        weight, "gtp_remat_size", 1
+    )  # config-access-exempt: Megatron 0.22 GTP-sharded params carry gtp_remat_size
+    if gtp_size <= 1:
+        return weight.shape[0]
+    pad = int(
+        getattr(weight, "pad_length", 0) or 0
+    )  # config-access-exempt: Megatron 0.22 GTP-sharded params carry optional pad_length
+    return weight.shape[0] * gtp_size - pad
+
+
 def host_out_local(host_attr: str) -> DimFn:
     """This rank's output width of the host linear ``host_attr``, read from its weight."""
 
     def resolve(module: nn.Module, _context: AttachContext) -> int:
-        return getattr(module, host_attr).weight.shape[
-            0
-        ]  # config-access-exempt: the architecture layout names the projection host attribute
+        return unsharded_dim0(
+            getattr(module, host_attr).weight
+        )  # config-access-exempt: the architecture layout names the projection host attribute
 
     return resolve
 

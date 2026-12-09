@@ -13,12 +13,13 @@ from miles.backends.megatron_utils.lora.native.spec.layout import (
     LayoutSpec,
     ModuleLayout,
     ProjectionBinding,
+    unsharded_dim0,
 )
 
 
 def _fc1_inter_local(mlp: nn.Module, _context: AttachContext) -> int:
     """Local intermediate width of the fused ``[gate; up]`` FC1."""
-    return mlp.linear_fc1.weight.shape[0] // 2
+    return unsharded_dim0(mlp.linear_fc1.weight) // 2
 
 
 def _build_split_fc1(
@@ -140,7 +141,7 @@ class LoRAFusedGateUp(LoRALinear):
 
 def _fc1_full_local(mlp: nn.Module, _context: AttachContext) -> int:
     """Local width of the whole fused ``[gate; up]`` FC1."""
-    return mlp.linear_fc1.weight.shape[0]
+    return unsharded_dim0(mlp.linear_fc1.weight)
 
 
 class FusedGateUpMLPSpec(LayoutSpec):

@@ -354,7 +354,7 @@ class DeepSeekV41AttentionSpec(AttentionSpecBase):
             reference=weight,
             context=context,
             in_features=weight.shape[1],
-            out_features=weight.shape[0],
+            out_features=L.unsharded_dim0(weight),
         )
         attach_adapter_forward(block.o_group_matmul, block.lora_o_a_adapter)
         return count + 1
@@ -433,4 +433,4 @@ def _is_replicated_linear(module: nn.Module, full_out: int) -> bool:
         getattr(module, "parallel_mode", None) == "duplicated"
     ):  # config-access-exempt: third-party projection modules may omit parallel_mode
         return True
-    return module.weight.shape[0] == full_out
+    return L.unsharded_dim0(module.weight) == full_out

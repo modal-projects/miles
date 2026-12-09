@@ -14,6 +14,7 @@ from miles.backends.megatron_utils.lora.native.modules.moe import (
     LoRASharedExpertsAdapter,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
+from miles.backends.megatron_utils.lora.native.spec.layout import unsharded_dim0
 
 
 class GroupedExpertsSpec:
@@ -76,7 +77,7 @@ class GroupedExpertsSpec:
                 hf_prefix=fc2_prefix,
                 hf_leaf=self.down_hf_leaf,
                 reference=fc2.weight0,
-                width=fc2.weight0.shape[0],
+                width=unsharded_dim0(fc2.weight0),
                 **common,
             )
             attach_adapter_forward(fc2, experts.lora_fc2_adapter)
@@ -94,7 +95,7 @@ class GroupedExpertsSpec:
     @staticmethod
     def _attach_shared(shared: nn.Module, layer: nn.Module, context: AttachContext) -> int:
         subs = list(shared.experts)
-        local_intermediate = shared.experts[0].linear_fc1.weight.shape[0] // 2
+        local_intermediate = unsharded_dim0(shared.experts[0].linear_fc1.weight) // 2
         adapter = LoRASharedExpertsAdapter(
             hf_prefix=context.naming.block_prefix(layer, subs[0].linear_fc1.weight, ["w1", "w3", "w2"]),
             fc1_reference=subs[0].linear_fc1.weight,
