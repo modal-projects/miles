@@ -34,6 +34,10 @@ class LMHeadContext:
         Runs the output layer itself, which sums the hidden gradient over TP in its backward; the rows are
         already gathered, so its own sequence-parallel gather is off, here and when checkpointing replays it.
         """
+        weight = self.output_weight if self.output_weight is not None else self.output_layer.weight
+        if weight is not None and hidden_rows.dtype != weight.dtype:
+            # combined-1F1B PostProcessNode unconditionally upcasts outputs via float16_to_fp32.
+            hidden_rows = hidden_rows.to(weight.dtype)
         with _sequence_parallel_off(self.output_layer):
             logits, _ = self.output_layer(
                 hidden_rows.unsqueeze(1), weight=self.output_weight, runtime_gather_output=False
