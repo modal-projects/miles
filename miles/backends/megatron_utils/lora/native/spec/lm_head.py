@@ -10,6 +10,7 @@ import torch.nn as nn
 from miles.backends.megatron_utils.lora.native.modules.linear import attach_adapter_forward, build_adapter
 from miles.backends.megatron_utils.lora.native.modules.lm_head import LoRAOutputHead
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
+from miles.backends.megatron_utils.lora.native.spec.layout import unsharded_dim0
 
 
 class LMHeadSpec:
@@ -34,7 +35,7 @@ class LMHeadSpec:
                 hf_prefix=f"{hf_module}.",
                 reference=weight,
                 context=slot_context,
-                vocab_local=weight.shape[0],
+                vocab_local=unsharded_dim0(weight),
                 unpadded_vocab_size=args.backend.vocab_size,
                 tied=tied,
             ),
@@ -61,7 +62,7 @@ class InklingLMHeadSpec:
                 hf_prefix="language_model.lm_head.",
                 reference=output_layer.weight,
                 context=slot_context,
-                vocab_local=output_layer.weight.shape[0],
+                vocab_local=unsharded_dim0(output_layer.weight),
                 mup_width_multiplier=float(mup) if mup else None,
                 unpadded_vocab_size=unpadded_vocab_size,
             ),
