@@ -595,3 +595,10 @@ class LinearAttentionLayer(MegatronModule):
         else:
             output = reduce_from_tensor_model_parallel_region(output, group=self.tp_group)
         return output, None
+
+    def backward_dw(self) -> None:
+        """No-op delayed-wgrad hook for Megatron 1F1B EP overlap (_BackwardDWWrapper).
+
+        LinearAttentionLayer uses plain bf16 linears without TE delayed wgrad deferral.
+        """
+        return
