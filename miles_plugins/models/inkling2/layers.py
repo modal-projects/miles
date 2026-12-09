@@ -44,7 +44,7 @@ def _context_layout(context_size: int, packed, total: int, device: torch.device)
     if context_size == 1:
         return None
     if packed is None or packed.qkv_format != "thd":
-        raise ValueError("Inkling2 Mini context parallelism requires packed THD inputs")
+        raise ValueError("Inkling2 context parallelism requires packed THD inputs")
     cp = get_parallel_state().cp
     # Real batches carry host boundaries; standalone callers can supply PackedSeqParams.
     boundaries = getattr(packed, "cu_seqlens_host", None)  # config-access-exempt: optional host copy
@@ -144,6 +144,12 @@ class Inkling2Attention(MegatronModule):
             self.v_sconv_weight_proj = nn.Parameter(torch.zeros(self.num_kv_heads * width, hidden, dtype=dtype))
         self.attn_sconv_weight = _static_conv_weight(width, hidden, dtype)
         self._block_masks: dict = {}
+        self._attend = relative_attention
+        if inkling2.attention_backend == "fa4":
+            # FlashAttention and CuTe are optional CUDA dependencies.
+            from miles_plugins.models.inkling2.flash_attention import relative_attention as flash_attention
+
+            self._attend = flash_attention
 
     def _column_linear(self, input_size: int, output_size: int) -> TEColumnParallelLinear:
         return TEColumnParallelLinear(
@@ -204,7 +210,12 @@ class Inkling2Attention(MegatronModule):
             output_scale=tau,
         )
         rel_logits = torch.einsum("thd,de->the", r, self.rel_proj)
-        out, lse = relative_attention(
+        layout_kwargs = (
+            {"query_spans": layout.spans if layout is not None else None}
+            if self.inkling2.attention_backend == "fa4"
+            else {}
+        )
+        out, lse = self._attend(
             q,
             k,
             v,
@@ -214,6 +225,7 @@ class Inkling2Attention(MegatronModule):
             block_mask_cache=self._block_masks,
             query_indices=layout.indices if layout is not None else None,
             autotune=not self.inkling2.long_context,
+            **layout_kwargs,
         )
         out = out.float() * torch.sigmoid(gate.view(total, self.num_heads, self.head_dim).float())
         out = out * torch.sigmoid(lse - sink.float()).unsqueeze(-1)

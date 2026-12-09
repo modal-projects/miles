@@ -250,6 +250,46 @@ def test_context_layout_rejects_unrepresentable_packed_boundaries(lengths, size)
         ContextLayout.build(lengths, 0, size, torch.device("cpu"))
 
 
+@pytest.mark.parametrize("size", [2, 4, 8])
+@pytest.mark.parametrize("window", [None, 3])
+def test_context_spans_preserve_packed_attention_and_gradients(size, window):
+    torch.manual_seed(17)
+    lengths = [4 * size, 6 * size, 2 * size]
+    total = sum(lengths)
+    actual = [torch.randn(total, 4, dtype=torch.float64, requires_grad=True) for _ in range(3)]
+    reference = [value.detach().clone().requires_grad_() for value in actual]
+    segment = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
+    rows = torch.arange(total)
+    distance = rows[:, None] - rows[None, :]
+    keep = (distance >= 0) & (segment[:, None] == segment[None, :])
+    if window is not None:
+        keep &= distance <= window
+    q, k, v = reference
+    expected = (q @ k.T / 2).masked_fill(~keep, -torch.inf).softmax(-1) @ v
+    expected.square().sum().backward()
+    losses = []
+    for rank in range(size):
+        layout = ContextLayout.build(lengths, rank, size, rows.device)
+        q, k, v = actual
+        local_q = layout.local(q)
+        outputs = []
+        for span in layout.spans:
+            queries = local_q[span.query_start : span.query_stop]
+            keys, values = k[span.key_start : span.key_stop], v[span.key_start : span.key_stop]
+            # FlashAttention aligns shorter query slices with the end of their KV prefix.
+            distance = torch.arange(len(queries))[:, None] + len(keys) - len(queries) - torch.arange(len(keys))
+            keep = distance >= 0
+            if window is not None:
+                keep &= distance <= window
+            outputs.append((queries @ keys.T / 2).masked_fill(~keep, -torch.inf).softmax(-1) @ values)
+        output = torch.cat(outputs)
+        torch.testing.assert_close(output, layout.local(expected), atol=1e-12, rtol=1e-12)
+        losses.append(output.square().sum())
+    sum(losses).backward()
+    for value, expected_value in zip(actual, reference, strict=True):
+        torch.testing.assert_close(value.grad, expected_value.grad, atol=1e-12, rtol=1e-12)
+
+
 def _context_gather_gradient_worker(rank: int, init_file: str):
 
     dist.init_process_group(

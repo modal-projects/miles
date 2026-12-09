@@ -73,6 +73,7 @@ class Inkling2Config:
     expert_fake_quant: tuple[str, ...] = ()
     loop: LoopConfig | None = None
     long_context: bool = False
+    attention_backend: str = "flex"
 
     @classmethod
     def from_text_config(cls, text_cfg: dict) -> Inkling2Config:
@@ -87,6 +88,7 @@ class Inkling2Config:
             "expert_fake_quant",
             "loop",
             "long_context",
+            "attention_backend",
             block,
         }
         return cls(
@@ -150,8 +152,6 @@ def build_inkling2_config(text_cfg: dict, args) -> TransformerConfig:
     )
     assert not config.sequence_parallel, "Inkling2 does not support sequence parallelism"
     config.inkling2 = Inkling2Config.from_text_config(text_cfg)
-    if config.inkling2.loop is None:
-        assert config.context_parallel_size == 1, "Inkling2 Small supports CP=1"
     return config
 
 
@@ -301,6 +301,7 @@ def inkling2_model_provider(pre_process=True, post_process=True, vp_stage=None, 
         config.inkling2,
         expert_fake_quant=_expert_formats(args.hf_checkpoint, text_cfg),
         long_context=args.inkling2_long_context,
+        attention_backend=args.inkling2_attention_backend,
     )
     return Inkling2GPTModel(
         config=config,
