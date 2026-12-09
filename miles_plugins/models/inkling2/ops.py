@@ -6,12 +6,12 @@ import math
 from functools import cache
 
 import torch
-import torch.nn.functional as F
 from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 
 from miles.utils.mxfp8 import mxfp8_quantize
 from miles.utils.nvfp4 import FP4_E2M1_MAX, nvfp4_quantize_1d, nvfp4_weight_e4m3_max
 from miles_plugins.mbridge.inkling2 import dequantize_mxfp8, dequantize_nvfp4
+from miles_plugins.models.inkling2.convolution import short_conv  # noqa: F401
 from miles_plugins.models.inkling2.residual import attn_res_mix  # noqa: F401
 from miles_plugins.models.inkling.ops import flex_compiled
 
@@ -35,36 +35,8 @@ def attn_res_partial(partial: torch.Tensor, addend: torch.Tensor, *, normalize_v
 def positions_in_sequence(seqlens: list[int], device: torch.device) -> torch.Tensor:
     lengths = torch.tensor(seqlens, device=device)
     starts = torch.cumsum(lengths, 0) - lengths
-    return torch.arange(int(lengths.sum()), device=device) - torch.repeat_interleave(starts, lengths)
-
-
-def short_conv(
-    x: torch.Tensor,
-    positions: torch.Tensor,
-    static_weight: torch.Tensor,
-    *,
-    dynamic_weight: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Residual causal short convolution over packed sequences ([T, C] -> [T, C]).
-
-    ``static_weight`` is [W, C] indexed by lag (lag 0 is the current token).
-    ``dynamic_weight`` is [T, heads, W]; it is shared by the channels of a head and added
-    to the static weight. The output is scaled by (W * (2 if dynamic else 1) + 1) ** -0.5.
-    """
-    width = static_weight.shape[0]
-    weight = static_weight.float().unsqueeze(0)
-    if dynamic_weight is not None:
-        head_dim = x.shape[-1] // dynamic_weight.shape[1]
-        dynamic = dynamic_weight.float().repeat_interleave(head_dim, dim=1).transpose(1, 2)
-        weight = weight + dynamic
-    xf = x.float()
-    out = xf
-    for lag in range(width):
-        shifted = F.pad(xf, (0, 0, lag, 0))[: xf.shape[0]]
-        shifted = shifted * (positions >= lag).unsqueeze(-1)
-        out = out + weight[:, lag] * shifted
-    scale = (width * (2 if dynamic_weight is not None else 1) + 1) ** -0.5
-    return (out * scale).to(x.dtype)
+    total = sum(seqlens)
+    return torch.arange(total, device=device) - torch.repeat_interleave(starts, lengths, output_size=total)
 
 
 def l2_clip(

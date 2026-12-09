@@ -64,8 +64,13 @@ def _context_conv(values, positions, weight, layout, dynamic_weight=None, *, loc
     gathered = layout.gather(values, group)
     if dynamic_weight is not None:
         dynamic_weight = layout.gather(dynamic_weight, group)
-    output = short_conv(gathered, positions, weight, dynamic_weight=dynamic_weight)
-    return layout.local(output) if local else output
+    return short_conv(
+        gathered,
+        positions,
+        weight,
+        dynamic_weight=dynamic_weight,
+        query_indices=layout.indices if local else None,
+    )
 
 
 class Inkling2RMSNorm(nn.Module):
@@ -306,6 +311,12 @@ class Inkling2TransformerLayer(TransformerLayer):
         assert self.config.pipeline_model_parallel_size == 1, "Inkling2 attention residuals need PP=1"
         inkling2 = self.config.inkling2
         self.inkling2 = inkling2
+        self._mix = attn_res_mix
+        if inkling2.attention_backend == "fa4" and not inkling2.long_context:
+            # Triton is optional outside the CUDA FlashAttention path.
+            from miles_plugins.models.inkling2.residual_fused import attn_res_mix as fused_mix
+
+            self._mix = fused_mix
         self.layer_idx = self.layer_number - 1
         self.is_local = self.layer_idx in inkling2.local_layer_ids
         hidden, eps = self.config.hidden_size, inkling2.rms_norm_eps
@@ -337,7 +348,7 @@ class Inkling2TransformerLayer(TransformerLayer):
     ) -> tuple[torch.Tensor, ...]:
         if blocks:
             queries = self.attn_query.view(-1, partial.shape[-1])
-            mixed = attn_res_mix([*blocks, partial], queries, normalize_values=self.inkling2.attn_res_normalize_values)
+            mixed = self._mix([*blocks, partial], queries, normalize_values=self.inkling2.attn_res_normalize_values)
         else:
             mixed = [partial] * (1 if self.is_local else 3)
         if messages is not None:
@@ -358,11 +369,9 @@ class Inkling2TransformerLayer(TransformerLayer):
     def _mlp_input(self, partial, blocks, attention, is_boundary, messages=None) -> torch.Tensor:
         normalize = self.inkling2.attn_res_normalize_values
         if is_boundary:
-            (mixed,) = attn_res_mix(
-                [*blocks, partial, attention], self.mlp_query.view(1, -1), normalize_values=normalize
-            )
+            (mixed,) = self._mix([*blocks, partial, attention], self.mlp_query.view(1, -1), normalize_values=normalize)
         elif blocks:
-            (mixed,) = attn_res_mix(
+            (mixed,) = self._mix(
                 [*blocks, partial], self.mlp_query.view(1, -1), normalize_values=normalize, partial_addend=attention
             )
         else:
@@ -404,9 +413,13 @@ class Inkling2TransformerLayer(TransformerLayer):
         else:
             partial = (partial.float() + attention.float() + mlp_output.float()).to(partial.dtype)
         if self.layer_number == self.config.num_layers:
-            (partial,) = attn_res_mix(
+            (partial,) = self._mix(
                 [*blocks, partial],
                 self.output_query.view(1, -1),
                 normalize_values=self.inkling2.attn_res_normalize_values,
             )
-        return partial, residual_context(blocks, context, updated=is_boundary or not self.inkling2.long_context)
+        return partial, residual_context(
+            blocks,
+            context,
+            updated=is_boundary or (not self.inkling2.long_context and self.inkling2.attention_backend != "fa4"),
+        )

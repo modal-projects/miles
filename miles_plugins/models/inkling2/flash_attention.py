@@ -1,6 +1,5 @@
 """CUDA FlashAttention with a local backward for Inkling2's learned relative bias."""
 
-import math
 from collections.abc import Sequence
 from functools import cache
 
@@ -40,55 +39,59 @@ def _bias_backward(
     QM: tl.constexpr,
     BK: tl.constexpr,
     BD: tl.constexpr,
+    ROW_START: tl.constexpr,
+    BM: tl.constexpr,
 ):
     tile = tl.program_id(0)
     h = tl.program_id(1)
-    kt = tl.program_id(2)
     # A 64K relative-bias buffer exceeds signed 32-bit element offsets.
-    rows = (tile * QM + tl.arange(0, 16)).to(tl.int64)
-    valid = (rows < N) & (tl.arange(0, 16) < QM)
+    rows = (ROW_START + tile * QM + tl.arange(0, BM)).to(tl.int64)
+    valid = (rows < N) & (tl.arange(0, BM) < QM)
     dims = tl.arange(0, BD)
-    first = tl.load(IND + tile * QM)
+    first = tl.load(IND + ROW_START + tile * QM)
     query = tl.load(IND + rows, valid, 0)
     start = tl.load(START + rows, valid, 0)
-    keys = first - E + 1 + kt * BK + tl.arange(0, BK)
     kvh = h // (H // HK)
     q = tl.load(Q + rows[:, None] * H * D + h * D + dims[None, :], valid[:, None] & (dims[None, :] < D), 0)
-    k = tl.load(
-        K + keys[None, :] * HK * D + kvh * D + dims[:, None],
-        (keys[None, :] >= 0) & (keys[None, :] < NK) & (dims[:, None] < D),
-        0,
-    )
-    v = tl.load(
-        V + keys[None, :] * HK * D + kvh * D + dims[:, None],
-        (keys[None, :] >= 0) & (keys[None, :] < NK) & (dims[:, None] < D),
-        0,
-    )
     do = tl.load(DO + rows[:, None] * H * D + h * D + dims[None, :], valid[:, None] & (dims[None, :] < D), 0)
     out = tl.load(OUT + rows[:, None] * H * D + h * D + dims[None, :], valid[:, None] & (dims[None, :] < D), 0).to(
         tl.float32
     )
-    distance = query[:, None] - keys[None, :]
-    relative = tl.load(
-        R + rows[:, None] * H * E + h * E + distance, valid[:, None] & (distance >= 0) & (distance < E), 0
-    ).to(tl.float32)
     lse = tl.load(L + rows * H + h, valid, 0)
     dlse = tl.load(DL + rows * H + h, valid, 0)
-    score = tl.dot(q, k, input_precision="ieee") * SCALE + relative
-    keep = (
-        valid[:, None]
-        & (keys[None, :] >= start[:, None])
-        & (keys[None, :] < NK)
-        & (distance >= 0)
-        & (distance < E)
-        & (distance <= WINDOW)
-    )
-    probability = tl.exp(tl.where(keep, score - lse[:, None], float("-inf")))
     delta = tl.sum(do.to(tl.float32) * out, axis=1)
-    derivative = probability * (tl.dot(do, v, input_precision="ieee") - delta[:, None] + dlse[:, None])
-    tl.store(
-        DR + rows[:, None] * H * E + h * E + distance, derivative, valid[:, None] & (distance >= 0) & (distance < E)
-    )
+    for kt in range(tl.cdiv(E + QM - 1, BK)):
+        keys = first - E + 1 + kt * BK + tl.arange(0, BK)
+        k = tl.load(
+            K + keys[None, :] * HK * D + kvh * D + dims[:, None],
+            (keys[None, :] >= 0) & (keys[None, :] < NK) & (dims[:, None] < D),
+            0,
+        )
+        v = tl.load(
+            V + keys[None, :] * HK * D + kvh * D + dims[:, None],
+            (keys[None, :] >= 0) & (keys[None, :] < NK) & (dims[:, None] < D),
+            0,
+        )
+        distance = query[:, None] - keys[None, :]
+        relative = tl.load(
+            R + rows[:, None] * H * E + h * E + distance, valid[:, None] & (distance >= 0) & (distance < E), 0
+        ).to(tl.float32)
+        score = tl.dot(q, k, input_precision="ieee") * SCALE + relative
+        keep = (
+            valid[:, None]
+            & (keys[None, :] >= start[:, None])
+            & (keys[None, :] < NK)
+            & (distance >= 0)
+            & (distance < E)
+            & (distance <= WINDOW)
+        )
+        probability = tl.exp(tl.where(keep, score - lse[:, None], float("-inf")))
+        derivative = probability * (tl.dot(do, v, input_precision="ieee") - delta[:, None] + dlse[:, None])
+        tl.store(
+            DR + rows[:, None] * H * E + h * E + distance,
+            derivative,
+            valid[:, None] & (distance >= 0) & (distance < E),
+        )
 
 
 class _RelativeBiasGradient(torch.autograd.Function):
@@ -104,7 +107,7 @@ class _RelativeBiasGradient(torch.autograd.Function):
             torch.tensor(lengths, device=q.device),
             output_size=q.shape[0],
         )
-        ctx.query_tile = math.gcd(16, *lengths)
+        ctx.spans = tuple(spans)
         ctx.window = window
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(
@@ -130,31 +133,36 @@ class _RelativeBiasGradient(torch.autograd.Function):
             grad_out = torch.zeros_like(out)
         if grad_lse is None:
             grad_lse = torch.zeros_like(lse)
-        _bias_backward[(triton.cdiv(tokens, ctx.query_tile), heads, triton.cdiv(extent + ctx.query_tile - 1, 64))](
-            q,
-            k,
-            v,
-            relative,
-            out,
-            lse,
-            grad_out.contiguous(),
-            grad_lse.contiguous(),
-            indices,
-            starts,
-            gradient,
-            tokens,
-            k.shape[0],
-            heads,
-            k.shape[1],
-            dim,
-            extent,
-            dim**-0.5,
-            extent - 1 if ctx.window is None else ctx.window,
-            ctx.query_tile,
-            64,
-            triton.next_power_of_2(dim),
-            num_warps=4,
-        )
+        grad_out = grad_out.contiguous()
+        grad_lse = grad_lse.contiguous()
+        for span in ctx.spans:
+            _bias_backward[(triton.cdiv(span.query_stop - span.query_start, 32), heads)](
+                q,
+                k,
+                v,
+                relative,
+                out,
+                lse,
+                grad_out,
+                grad_lse,
+                indices,
+                starts,
+                gradient,
+                span.query_stop,
+                k.shape[0],
+                heads,
+                k.shape[1],
+                dim,
+                extent,
+                dim**-0.5,
+                extent - 1 if ctx.window is None else ctx.window,
+                32,
+                64,
+                max(16, triton.next_power_of_2(dim)),
+                span.query_start,
+                32,
+                num_warps=4,
+            )
         return grad_out, grad_lse, None, None, None, gradient, None, None, None
 
 
