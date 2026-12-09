@@ -313,9 +313,10 @@ class KimiK3TransformerLayer(TransformerLayer):
 
         # Stage entry/exit layers for this virtual chunk; works uniformly across PP, uneven PP,
         # VPP, and pipeline_model_parallel_layout.
+        vp_stage = kwargs.get("vp_stage")
         pp_rank = get_pg_rank(self.pg_collection.pp)
-        stage_offset = get_transformer_layer_offset(self.config, self.vp_stage, pp_rank)
-        num_layers_in_stage = get_num_layers_to_build(self.config, self.vp_stage, pp_rank)
+        stage_offset = get_transformer_layer_offset(self.config, vp_stage, pp_rank)
+        num_layers_in_stage = get_num_layers_to_build(self.config, vp_stage, pp_rank)
         layer_idx = self.layer_number - 1
         self.is_stage_entry = layer_idx == stage_offset and layer_idx > 0
         self.is_stage_exit = (
