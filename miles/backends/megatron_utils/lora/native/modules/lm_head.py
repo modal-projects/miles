@@ -7,7 +7,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from miles.backends.megatron_utils.lora.native.distributed import branch_input
-from miles.backends.megatron_utils.lora.native.modules.linear import PhasedLoRAAdapter, new_lora_parameter
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    NativeMultiLoRAAdapter,
+    PhasedLoRAAdapter,
+    new_lora_parameter,
+)
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
@@ -109,3 +113,52 @@ class LoRAOutputHead(PhasedLoRAAdapter):
 
     def _served_rows(self, padded_rows: int) -> int:
         return min(self.unpadded_vocab_size or padded_rows, padded_rows)
+
+
+class MemoryEfficientLoRAOutputHead(LoRAOutputHead):
+    def add_delta(self, out, delta):
+        rows = out.numel() // out.shape[-1]
+        return _AddOutputDelta.apply(out, delta, (rows,), (self.context.lora.scale,))
+
+
+class MemoryEfficientMultiLoRAOutputHead(NativeMultiLoRAAdapter):
+    def forward(self, x, base_module, *host_args):
+        slots = self._routed_slots()
+        if len(slots) == 1:
+            self._routed_counts(x.numel() // x.shape[-1], slots)
+            return self.adapters[slots[0]](x, base_module, *host_args)
+        return super().forward(x, base_module, *host_args)
+
+    def add_delta(self, out, delta):
+        slots = self._routed_slots()
+        counts = self._routed_counts(out.numel() // out.shape[-1], slots)
+        scales = tuple(self.lora_alphas_by_slot[slot] / self.lora_ranks_by_slot[slot] for slot in slots)
+        return _AddOutputDelta.apply(out, delta, tuple(counts), scales)
+
+
+class _AddOutputDelta(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, out, delta, counts, scales):
+        ctx.counts, ctx.scales = counts, scales
+        ctx.delta_shape, ctx.delta_dtype = delta.shape, delta.dtype
+        ctx.mark_dirty(out)
+        width = out.shape[-1]
+        for output, update, scale in zip(
+            out.view(-1, width).split(counts), delta.reshape(-1, width).split(counts), scales, strict=True
+        ):
+            output.add_(update, alpha=scale)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_delta = torch.empty(ctx.delta_shape, device=grad_output.device, dtype=ctx.delta_dtype)
+        width = grad_output.shape[-1]
+        for gradient, result, scale in zip(
+            grad_output.reshape(-1, width).split(ctx.counts),
+            grad_delta.view(-1, width).split(ctx.counts),
+            ctx.scales,
+            strict=True,
+        ):
+            for start in range(0, len(gradient), 1024):
+                result[start : start + 1024].copy_(gradient[start : start + 1024] * scale)
+        return grad_output, grad_delta, None, None

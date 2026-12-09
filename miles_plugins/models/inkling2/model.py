@@ -34,6 +34,7 @@ from miles_plugins.models.inkling2.layers import (
     Inkling2TransformerLayer,
 )
 from miles_plugins.models.inkling2.loop import LoopConfig, LoopQueries, run_layer, run_loop
+from miles_plugins.models.inkling2.memory import offload_saved_tensors, offloaded_softcap_logits
 from miles_plugins.models.inkling2.ops import softcap_logits
 
 if TYPE_CHECKING:
@@ -71,6 +72,7 @@ class Inkling2Config:
     # Per layer, the format the trainer fake-quantizes trained expert weights to; empty keeps bf16.
     expert_fake_quant: tuple[str, ...] = ()
     loop: LoopConfig | None = None
+    long_context: bool = False
 
     @classmethod
     def from_text_config(cls, text_cfg: dict) -> Inkling2Config:
@@ -80,7 +82,13 @@ class Inkling2Config:
         # older checkpoints name the block size n_layers_per_attnres_block
         block = "n_layers_per_attn_res_block"
         block_size = text_cfg[block] if block in text_cfg else text_cfg["n_layers_per_attnres_block"]
-        names = cls.__dataclass_fields__.keys() - {"local_layer_ids", "expert_fake_quant", "loop", block}
+        names = cls.__dataclass_fields__.keys() - {
+            "local_layer_ids",
+            "expert_fake_quant",
+            "loop",
+            "long_context",
+            block,
+        }
         return cls(
             loop=LoopConfig.from_text_config(text_cfg),
             local_layer_ids=frozenset(text_cfg["local_layer_ids"]),
@@ -227,6 +235,7 @@ class Inkling2GPTModel(GPTModel):
             decoder_input = self.embed_norm(self.embedding(input_ids=input_ids, position_ids=position_ids))
         return super()._preprocess(input_ids, position_ids, decoder_input, *args, **kwargs)
 
+    @offload_saved_tensors
     def forward(
         self,
         *args,
@@ -255,8 +264,12 @@ class Inkling2GPTModel(GPTModel):
 
     def _scale_logits(self, logits):
         inkling2 = self.config.inkling2
-        logits = softcap_logits(logits, inkling2.final_logit_softcapping)
         vocab_start = self.output_layer.output_size_per_partition * self.pg_collection.tp.rank()
+        if inkling2.long_context:
+            return offloaded_softcap_logits(
+                logits, inkling2.final_logit_softcapping, vocab_start, inkling2.unpadded_vocab_size
+            )
+        logits = softcap_logits(logits, inkling2.final_logit_softcapping)
         padded = torch.arange(logits.shape[-1], device=logits.device) + vocab_start >= inkling2.unpadded_vocab_size
         # The engine masks with -inf; a finite minimum gives the same probabilities (exp
         # underflows to 0) and keeps p * log p finite in the entropy metric.
@@ -280,9 +293,15 @@ def _frozen_vision_tower(hf_checkpoint: str) -> torch.nn.Module:
 
 
 def inkling2_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args: TrainerConfig):
+    if args.inkling2_long_context and (args.log_probs_backend != "fused" or args.recompute_loss_function):
+        raise ValueError("Inkling2 long context requires --log-probs-backend fused without loss recomputation")
     text_cfg = load_inkling2_text_config(args.hf_checkpoint)
     config = build_inkling2_config(text_cfg, args.backend)
-    config.inkling2 = replace(config.inkling2, expert_fake_quant=_expert_formats(args.hf_checkpoint, text_cfg))
+    config.inkling2 = replace(
+        config.inkling2,
+        expert_fake_quant=_expert_formats(args.hf_checkpoint, text_cfg),
+        long_context=args.inkling2_long_context,
+    )
     return Inkling2GPTModel(
         config=config,
         transformer_layer_spec=get_inkling2_block_spec(config),

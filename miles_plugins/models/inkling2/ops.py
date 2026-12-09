@@ -12,6 +12,7 @@ from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, fle
 from miles.utils.mxfp8 import mxfp8_quantize
 from miles.utils.nvfp4 import FP4_E2M1_MAX, nvfp4_quantize_1d, nvfp4_weight_e4m3_max
 from miles_plugins.mbridge.inkling2 import dequantize_mxfp8, dequantize_nvfp4
+from miles_plugins.models.inkling2.residual import attn_res_mix  # noqa: F401
 from miles_plugins.models.inkling.ops import flex_compiled
 
 
@@ -21,32 +22,6 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float, out_dtype
     if weight is not None:
         y = y * weight.float()
     return y.to(out_dtype)
-
-
-def attn_res_mix(
-    sources: list[torch.Tensor],
-    queries: torch.Tensor,
-    *,
-    normalize_values: bool,
-    partial_addend: torch.Tensor | None = None,
-) -> list[torch.Tensor]:
-    """Block attention residual: per token, softmax attention across depth.
-
-    ``sources`` are the completed blocks followed by the current partial block;
-    ``partial_addend`` is added to the partial block in fp32 (the attention output of a
-    non-boundary layer, which the engine does not round into the partial). Each row of
-    ``queries`` ([n_queries, hidden]) yields one fp32 mixture.
-    """
-    values = torch.stack([s.float() for s in sources])
-    if partial_addend is not None:
-        values = torch.cat((values[:-1], (values[-1] + partial_addend.float()).unsqueeze(0)))
-    inv_rms = torch.rsqrt(values.square().mean(dim=-1) + 1e-6)
-    scaled_queries = queries.float() * queries.shape[-1] ** -0.5
-    logits = torch.einsum("n...d,qd,n...->q...n", values, scaled_queries, inv_rms)
-    probabilities = torch.softmax(logits, dim=-1)
-    if normalize_values:
-        values = values * inv_rms.unsqueeze(-1)
-    return list(torch.einsum("q...n,n...d->q...d", probabilities, values).unbind(0))
 
 
 def attn_res_partial(partial: torch.Tensor, addend: torch.Tensor, *, normalize_values: bool) -> torch.Tensor:
@@ -168,6 +143,7 @@ def relative_attention(
     window: int | None,
     block_mask_cache: dict,
     query_indices: torch.Tensor | None = None,
+    autotune: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Causal GQA attention with a learned relative bias, returning (out, lse).
 
@@ -211,10 +187,10 @@ def relative_attention(
             Q_LEN=total,
             KV_LEN=key_total,
             device=q.device,
-            _compile=query_indices is not None,
+            _compile=query_indices is not None or not autotune,
         )
         block_mask_cache[key] = block_mask
-    attend = flex_compiled() if query_indices is None else context_flex_compiled()
+    attend = flex_compiled() if query_indices is None and autotune else context_flex_compiled()
     out, aux = attend(
         q.permute(1, 0, 2).unsqueeze(0),
         k.permute(1, 0, 2).unsqueeze(0),

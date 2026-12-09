@@ -66,7 +66,7 @@ class Model(nn.Module):
         return self.output_layer(x)[0]
 
 
-def attach(model: Model, slots: int | None) -> Model:
+def attach(model: Model, slots: int | None, *, long_context: bool = False) -> Model:
     spec = MODEL_SPECS["inkling2"]
     context = AttachContext(
         lora=LoRAConfig(rank=4, alpha=8, dropout=0, target_modules=None, num_slots=slots),
@@ -76,15 +76,16 @@ def attach(model: Model, slots: int | None) -> Model:
         naming=spec.declared_naming,
     )
     spec.attention.attach(model.layer.self_attention, model.layer, context)
-    spec.lm_head.attach(model, SimpleNamespace(), context)
+    spec.lm_head.attach(model, SimpleNamespace(inkling2_long_context=long_context), context)
     return model
 
 
 @pytest.mark.parametrize("passes", [1, 3])
-def test_inkling2_mixed_slots_match_independent_adapters_and_keep_sink_frozen(passes) -> None:
+@pytest.mark.parametrize("long_context", [False, True])
+def test_inkling2_mixed_slots_match_independent_adapters_and_keep_sink_frozen(passes, long_context) -> None:
     torch.manual_seed(42)
     base = Model(passes).double()
-    multi = attach(deepcopy(base), 2)
+    multi = attach(deepcopy(base), 2, long_context=long_context)
     singles = [attach(deepcopy(base), None) for _ in range(2)]
     assert_every_adapter_slotted([multi])
     multis = list(iter_multi_lora_adapters([multi]))

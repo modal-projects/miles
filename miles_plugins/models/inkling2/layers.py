@@ -24,6 +24,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.replay_base import routing_replay_manager
 from miles_plugins.models.inkling2.context_parallel import ContextLayout
 from miles_plugins.models.inkling2.loop import MessageController
+from miles_plugins.models.inkling2.memory import offload_saved_tensors, residual_context
 from miles_plugins.models.inkling2.ops import (
     attn_res_mix,
     attn_res_partial,
@@ -212,6 +213,7 @@ class Inkling2Attention(MegatronModule):
             window=self.window,
             block_mask_cache=self._block_masks,
             query_indices=layout.indices if layout is not None else None,
+            autotune=not self.inkling2.long_context,
         )
         out = out.float() * torch.sigmoid(gate.view(total, self.num_heads, self.head_dim).float())
         out = out * torch.sigmoid(lse - sink.float()).unsqueeze(-1)
@@ -358,6 +360,7 @@ class Inkling2TransformerLayer(TransformerLayer):
             mixed = self.controllers["mlp"](mixed, queries(bank, index, "mlp"))
         return self.pre_mlp_layernorm(mixed)
 
+    @offload_saved_tensors
     def forward(
         self, hidden_states, attention_mask=None, context=None, packed_seq_params=None, loop_messages=None, **kwargs
     ):
@@ -389,10 +392,9 @@ class Inkling2TransformerLayer(TransformerLayer):
         else:
             partial = (partial.float() + attention.float() + mlp_output.float()).to(partial.dtype)
         if self.layer_number == self.config.num_layers:
-            (output,) = attn_res_mix(
+            (partial,) = attn_res_mix(
                 [*blocks, partial],
                 self.output_query.view(1, -1),
                 normalize_values=self.inkling2.attn_res_normalize_values,
             )
-            return output, torch.stack(blocks, dim=-2)
-        return partial, torch.stack(blocks, dim=-2)
+        return partial, residual_context(blocks, context, updated=is_boundary or not self.inkling2.long_context)

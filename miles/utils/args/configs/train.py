@@ -10,6 +10,13 @@ class TrainConfig(BaseConfig):
     trainer_model_id: str | None
     entry: Literal["train", "serve"] = "train"
 
+    inkling2_long_context: A[
+        bool,
+        Arg(
+            help="Use default attention tiles and CPU-saved activations/logits for Inkling2; requires the fused loss."
+        ),
+    ] = False
+
     train_backend: A[str, Arg(choices=["megatron", "fsdp", "torchtitan"], help="The backend for training.")] = (
         "megatron"
     )

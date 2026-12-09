@@ -8,7 +8,11 @@ import os
 import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.modules.linear import attach_adapter_forward, build_adapter
-from miles.backends.megatron_utils.lora.native.modules.lm_head import LoRAOutputHead
+from miles.backends.megatron_utils.lora.native.modules.lm_head import (
+    LoRAOutputHead,
+    MemoryEfficientLoRAOutputHead,
+    MemoryEfficientMultiLoRAOutputHead,
+)
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
@@ -83,14 +87,16 @@ class Inkling2LMHeadSpec:
         if not model.post_process:
             return 0
         output_layer = model.output_layer
+        head_type = MemoryEfficientLoRAOutputHead if args.inkling2_long_context else LoRAOutputHead
         adapter = build_adapter(
-            lambda: LoRAOutputHead(
+            lambda: head_type(
                 hf_prefix="model.llm.unembed.",
                 reference=output_layer.weight,
                 context=context,
                 vocab_local=output_layer.weight.shape[0],
             ),
             context,
+            multi_adapter_type=MemoryEfficientMultiLoRAOutputHead if args.inkling2_long_context else None,
         )
         model.lora_lm_head_adapter = adapter
         attach_adapter_forward(output_layer, adapter)
