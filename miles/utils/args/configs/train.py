@@ -17,6 +17,11 @@ class TrainConfig(BaseConfig):
         ),
     ] = False
 
+    inkling2_attention_backend: A[
+        str,
+        Arg(choices=["flex", "fa4"], help="Attention implementation for the native Inkling2 provider."),
+    ] = "flex"
+
     train_backend: A[str, Arg(choices=["megatron", "fsdp", "torchtitan"], help="The backend for training.")] = (
         "megatron"
     )

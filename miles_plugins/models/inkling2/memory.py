@@ -29,14 +29,19 @@ class _ActivationOffloader:
         value = tensor.detach()
         if (value.device, value.untyped_storage().data_ptr()) in self.parameter_storages:
             return value
-        return value.device, value.cpu()
+        if value.device.type == "cuda":
+            packed = torch.empty_like(value, device="cpu", pin_memory=True)
+            packed.copy_(value)
+        else:
+            packed = value.cpu()
+        return value.device, packed
 
     @staticmethod
     def unpack(saved):
         if isinstance(saved, torch.Tensor):
             return saved
         device, tensor = saved
-        return tensor.to(device)
+        return tensor.to(device, non_blocking=tensor.is_pinned())
 
 
 def residual_context(blocks, previous, *, updated):
