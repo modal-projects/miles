@@ -620,37 +620,31 @@ def get_data_iterator(
             indices, counts = _prefix_microbatch_schedule(args, rollout_data, num_local_gbs, num_steps_per_rollout)
             return _generate_data_iterator(rollout_data, None, indices), counts
         # calculate the number of mirobatches for each step
-        samples = rollout_data["total_lengths"]
+        samples = _effective_sample_lengths(args, rollout_data)
         assert len(samples) == num_local_samples
-        num_microbatches = []
-        # a fixed-shape trainer cannot run a microbatch above the cap, which the balanced partition ignores
-        num_microbatches_for = (
-            get_minimum_num_micro_batch_size if current_platform.dynamic_shapes else _num_microbatches_within_cap
-        )
-        for i in range(num_steps_per_rollout):
-            start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            num_microbatches.append(num_microbatches_for(samples[start:end], args.max_tokens_per_gpu * cp_size))
+        vpp_group = microbatch_group_size_per_vp_stage if vpp_size > 1 else 1
+        assert vpp_group is not None and vpp_group >= 1
+        num_microbatches = [
+            _num_microbatches_within_cap(
+                samples[i * num_local_gbs : (i + 1) * num_local_gbs],
+                args.max_tokens_per_gpu * cp_size,
+                step=vpp_group,
+            )
+            for i in range(num_steps_per_rollout)
+        ]
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)
 
-        if vpp_size > 1:
-            # vpp requies the number of microbatches to be divisible by vpp_size
-            num_microbatches = torch.clamp(
-                num_microbatches // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-                min=1,
-            )
-
         num_microbatches = num_microbatches.tolist()
 
         # balance the each micro batch
-        samples = rollout_data["total_lengths"]
         # balance the number of mirobatches across steps
         micro_batch_indices = []
         for i, num_mbs in enumerate(num_microbatches):
             start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            samples = rollout_data["total_lengths"][start:end]
-            partitions = get_seqlen_balanced_partitions(samples, num_mbs, equal_size=False)
+            step_samples = samples[start:end]
+            partitions = get_seqlen_balanced_partitions(step_samples, num_mbs, equal_size=False)
             for j in range(num_mbs):
                 for k in range(len(partitions[j])):
                     partitions[j][k] += start
@@ -709,16 +703,35 @@ def _prefix_microbatch_schedule(args, rollout_data, local_batch_size, num_steps)
     return indices, num_microbatches
 
 
-def _num_microbatches_within_cap(lengths: list[int], max_tokens: int) -> int:
+def _effective_sample_lengths(args: Namespace, rollout_data: RolloutBatch) -> list[int]:
+    """Per-sample token counts as materialized by ``get_batch`` (padded rollout max for BSHD)."""
+    total_lengths = rollout_data["total_lengths"]
+    if args.qkv_format != "bshd":
+        return total_lengths
+    if (max_seq_lens := rollout_data.get("max_seq_lens")) is not None:
+        return max_seq_lens
+    if not total_lengths:
+        return total_lengths
+    max_seq_len = max(total_lengths)
+    return [max_seq_len] * len(total_lengths)
+
+
+def _num_microbatches_within_cap(lengths: list[int], max_tokens: int, *, step: int = 1) -> int:
     """The fewest microbatches whose seqlen-balanced partition keeps each one within `max_tokens`.
 
     First-fit only bounds the count from below: the balanced partition ignores the cap.
+    When `step > 1` (VPP), rounds up to a multiple of `step` that still fits within `cap` and `len(lengths)`.
     """
     cap = max(max_tokens, max(lengths))
     num = get_minimum_num_micro_batch_size(lengths, max_tokens)
     while num < len(lengths) and _largest_partition(lengths, num) > cap:
         num += 1
-    return num
+    if step <= 1:
+        return num
+    aligned = ((num + step - 1) // step) * step
+    while aligned <= len(lengths) and _largest_partition(lengths, aligned) > cap:
+        aligned += step
+    return aligned if aligned <= len(lengths) else num
 
 
 def _largest_partition(lengths: list[int], num_partitions: int) -> int:

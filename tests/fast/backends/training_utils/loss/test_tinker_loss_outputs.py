@@ -142,3 +142,32 @@ def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, confi
     torch.testing.assert_close(torch.stack([output["loss"] for output in outputs]), expected_losses)
     torch.testing.assert_close(torch.cat([output["logprobs"] for output in outputs]), logprobs.detach())
     assert all(not output["loss"].requires_grad and not output["logprobs"].requires_grad for output in outputs)
+
+
+@pytest.mark.parametrize("attached_log_prob", [True, False], ids=["allgather_cp_attached", "zigzag_detached"])
+def test_empty_cp_rank_preserves_log_prob_autograd_graph(attached_log_prob):
+    """An empty CP shard keeps both log_probs (for allgather_cp backward collectives) and logits in the graph."""
+    make_parallel_state()
+    logits = torch.randn(1, 4, 8, requires_grad=True)
+    if attached_log_prob:
+        # Models an empty slice of allgather_cp_redistribute's differentiable all-reduce output.
+        upstream = (logits.sum(dtype=torch.float32) * 0.0).reshape(1)
+        log_prob = upstream[:0]
+        seen_grad = []
+        upstream.register_hook(lambda grad: seen_grad.append(grad.detach().clone()))
+    else:
+        log_prob = logits.new_zeros((0,), dtype=torch.float32)
+        seen_grad = None
+    batch = {"total_lengths": [2], "response_lengths": [1], "sample_indices": [0]}
+    loss, _ = tinker_losses._sum_loss_and_outputs(
+        Namespace(qkv_format="thd"),
+        batch,
+        logits,
+        [log_prob],
+        [log_prob.sum()],
+    )
+    assert loss.requires_grad and loss.item() == 0.0
+    loss.backward()
+    assert logits.grad is not None and torch.count_nonzero(logits.grad) == 0
+    if attached_log_prob:
+        assert len(seen_grad) == 1 and torch.count_nonzero(seen_grad[0]) == 0
