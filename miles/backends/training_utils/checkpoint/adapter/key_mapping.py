@@ -192,3 +192,16 @@ def map_named_tensors_to_hf_keys(
             raise AdapterSourceError(f"{key}: expert indices are not 0..E-1")
         weights[key] = torch.stack([experts[i] for i in range(len(experts))])
     return weights, fused_groups
+
+
+def shared_export_modules(group, targets):
+    """HF modules represented by a shared A and the component Bs in HF row order."""
+    parent = group[0].rpartition(".")[0]
+    unfused = set(group)
+    for fused_leaf, leaves in fused_leaves(parent, targets).items():
+        members = tuple(f"{parent}.{leaf}" for leaf in leaves)
+        if unfused.issuperset(members):
+            yield f"{parent}.{fused_leaf}", members
+            unfused.difference_update(members)
+    for member in sorted(unfused):
+        yield member, (member,)

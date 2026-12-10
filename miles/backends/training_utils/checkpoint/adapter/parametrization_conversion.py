@@ -82,7 +82,7 @@ def assert_parametrization_matches_run(
         )
 
 
-def _is_shared_expert_side(key: str) -> bool:
+def is_shared_expert_side(key: str) -> bool:
     """True when this expert factor is the side shared-outer keeps as ``[1, ...]``."""
     return (key.endswith(".lora_A") and any(s in key + "." for s in _EXPERT_INPUT_SIDE)) or (
         key.endswith(".lora_B") and any(s in key + "." for s in _EXPERT_OUTPUT_SIDE)
@@ -111,13 +111,13 @@ def apply_parametrization_conversion(
             # the per-expert side carries the expert count
             num_experts = max(v.shape[0] for k, v in weights.items() if ".experts." in k and v.dim() == 3)
             for key, value in weights.items():
-                if _is_shared_expert_side(key):
+                if is_shared_expert_side(key):
                     if value.shape[0] != 1:
                         raise AdapterSourceError(f"{key}: shared side must have dim0 = 1, got {tuple(value.shape)}")
                     weights[key] = value.expand(num_experts, *value.shape[1:]).clone()
         elif step.op == ConversionOp.COLLAPSE_SHARED_EXPERT_SIDE:
             for key, value in weights.items():
-                if _is_shared_expert_side(key):
+                if is_shared_expert_side(key):
                     if not bool((value == value[:1]).all()):
                         raise AdapterSourceError(f"{key}: experts differ; cannot share the outer factor")
                     weights[key] = value[:1].clone()
