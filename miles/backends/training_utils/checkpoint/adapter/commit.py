@@ -102,11 +102,11 @@ def write_adapter_dir(root: Path, name: str, *, tenant_digest: str | None = None
             # the commit must follow a durable write; DCP syncs only its own files
             for entry in (*path.iterdir(), path):
                 _fsync(entry)
-    except Exception as exc:
+    except BaseException as exc:
         error = exc
     try:
         raise_if_any_rank_failed(error)
-    except RuntimeError:
+    except BaseException:
         if is_rank0():
             _rmtree(path)
         raise

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -191,3 +193,56 @@ class TestTheConcreteBackends:
         actor_module = pytest.importorskip("miles.backends.fsdp_utils.actor")
 
         assert set(DRIVEN_METHODS) <= set(collect_rpc_method_specs(actor_module.FSDPTrainRayActor))
+
+
+def test_trainer_controller_persist_and_execute_slot_rank0() -> None:
+    from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+        RanksFailedError,
+        SnapshotIdMismatchError,
+    )
+    from miles.ray.train.group import TrainerController
+
+    exec_calls: list[tuple[str, dict]] = []
+    rank_calls: list[tuple[int, dict]] = []
+
+    async def fake_execute(fn_name: str, **kwargs):
+        exec_calls.append((fn_name, kwargs))
+        return [kwargs["directory"]]
+
+    def make_rank_handle(rank: int):
+        async def custom_rank0_op(**kwargs):
+            rank_calls.append((rank, kwargs))
+            return f"ok-{rank}"
+
+        return SimpleNamespace(custom_rank0_op=custom_rank0_op)
+
+    cell = SimpleNamespace(
+        cell_index=0,
+        is_alive=True,
+        execute=fake_execute,
+        _get_worker_handles=lambda: [make_rank_handle(0), make_rank_handle(1)],
+    )
+    controller = TrainerController.__new__(TrainerController)
+    controller._cells_by_id = {"cell-0": cell}
+
+    persisted = asyncio.run(
+        controller.persist_slot_checkpoint("snap-1", "/tmp/s1", timeout=45.0, cross_node=True)
+    )
+    assert persisted == ["/tmp/s1"]
+    assert exec_calls == [
+        (
+            "persist_slot_checkpoint",
+            {
+                "kill_on_failure": True,
+                "agreed_error_types": (RanksFailedError, SnapshotIdMismatchError),
+                "timeout": 45.0,
+                "snapshot_id": "snap-1",
+                "directory": "/tmp/s1",
+                "cross_node": True,
+            },
+        )
+    ]
+
+    result = asyncio.run(controller.execute_slot_rank0("custom_rank0_op", timeout=10.0, tag="v1"))
+    assert result == "ok-0"
+    assert rank_calls == [(0, {"tag": "v1"})]
