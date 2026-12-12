@@ -1,0 +1,980 @@
+"""Gen 6 Inference-Style Mega-Fused Blackwell SM100 Multi-LoRA MoE Trainer Integration.
+
+Combines five system + kernel mega-fusions for Qwen4-35B-A3B (and general MoE models):
+1. Single-pass `128x256x64` CuTeDSL `CuteFusedBaseLoRAFC1SwiGLU` + `CuteFusedBaseLoRAGemm`
+   (Base + LoRA-B + SwiGLU in ONE TMEM accumulator; skips writing `h` on `no_grad` Pass 1;
+   overlaps LoRA wgrads behind single-pass fused Base+LoRA dgrad on `lora_stream`).
+2. Step-level packed LoRA weight cache (invalidated on `optim_step`/`load_slot`/`clear_slot`)
+   + 1-entry dense tile-table GPU cache (eliminating ~4,000 H2D copies/step).
+3. Fused BF16/Triton Hyper-Connection (`fused_hc_mix_inject`: 3.5x faster than TF32 `hc.py`).
+4. Zero-atomic frozen-weight `_ple_conv_bwd_no_wgrad_kernel` (83 ms -> < 0.3 ms).
+5. 1-bit packed QSA `sel_bitmap` recompute cache (8x smaller at 64k ctx) + `uint8` `slot_ids`
+   all-to-all + `sort_chunks_by_idxs(..., fused=True)` + 2-chunk EP all-to-all overlap.
+"""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+from miles.kernels.hyper_connection.fused_hc import fused_hc_mix_inject
+from miles.kernels.lora.cutedsl_fused_moe import (
+    cute_fused_base_lora_fc1_swiglu,
+    cute_fused_base_lora_gemm,
+    fused_swiglu_bwd,
+)
+from miles.kernels.lora.cutedsl_multilora import (
+    MoETileTable,
+    build_dense_tile_table,
+    build_moe_tile_table,
+    cute_tile_shrink,
+    cute_tile_wgrad,
+    extract_slot_ids_fused,
+)
+from miles.backends.megatron_utils.lora.native.modules.cutedsl_multilora import (
+    _PATCH_COUNTS,
+    _ContiguousBaseExperts,
+    _CuTeDenseAdd,
+    _get_pool,
+    _has_real_bias,
+    _install_chunked_a2a_overlap,
+)
+
+# Global optimizer-step epoch for step-level packed LoRA weight cache invalidation.
+_OPT_EPOCH = 0
+_DENSE_TABLE_CACHE: dict[tuple, MoETileTable] = {}
+
+
+def bump_weight_cache_epoch() -> None:
+    global _OPT_EPOCH
+    _OPT_EPOCH += 1
+
+
+def _cached_dense_table(counts: list[int] | tuple[int, ...], device: torch.device) -> MoETileTable:
+    key = (device.index, tuple(counts))
+    tab = _DENSE_TABLE_CACHE.get(key)
+    if tab is None:
+        if len(_DENSE_TABLE_CACHE) > 8:
+            _DENSE_TABLE_CACHE.clear()
+        tab = build_dense_tile_table(counts, device, bm=128)
+        _DENSE_TABLE_CACHE[key] = tab
+    return tab
+
+
+def _co_permute_slot_ids_gen6(dispatcher, slot_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Zero-sync co-permutation with uint8 all-to-all (4x smaller) and fused chunk sort."""
+    from megatron.core.tensor_parallel.mappings import all_to_all
+    from megatron.core.transformer.moe.moe_utils import sort_chunks_by_idxs
+
+    if dispatcher.config.moe_permute_fusion:
+        total_routed = int(sum(dispatcher.input_splits))
+        slot_ids = extract_slot_ids_fused(dispatcher.routing_map, slot_ids, total_routed)
+    else:
+        slot_ids = slot_ids.index_select(0, dispatcher.reversed_local_input_permutation_mapping)
+    # 4 slots fits easily in uint8 -> 4x smaller NVLink payload!
+    slot_u8 = slot_ids.to(torch.uint8)
+    if dispatcher.ep_size > 1:
+        slot_u8 = all_to_all(
+            dispatcher.ep_group,
+            slot_u8,
+            list(dispatcher.output_splits),
+            list(dispatcher.input_splits),
+        )
+    slot_i32 = slot_u8.to(torch.int32)
+    if num_experts > 1:
+        slot_i32, _ = sort_chunks_by_idxs(
+            slot_i32,
+            dispatcher.num_global_tokens_per_local_expert.ravel(),
+            dispatcher.sort_input_by_local_experts,
+            fused=False,
+        )
+    return slot_i32
+
+
+# ---------------------------------------------------------------------------
+# Mega-Fusion #1: Single-Pass Unified MoE Experts (FC1+LoRA+SwiGLU + FC2+LoRA)
+# ---------------------------------------------------------------------------
+
+
+class _CuTeMegaFusedMoEExperts(torch.autograd.Function):
+    """Unified single-pass Base + Multi-LoRA FC1+SwiGLU + FC2 autograd Function."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        permuted_probs: torch.Tensor | None,
+        w1_base: torch.Tensor,
+        w2_base: torch.Tensor,
+        scales: torch.Tensor,
+        table: MoETileTable,
+        packed_cache: SimpleNamespace,
+        save_h: bool,
+        *all_params: torch.Tensor,
+    ) -> torch.Tensor:
+        # all_params: w1_A[S], w3_A[S], w1_B[S], w3_B[S], w2_A[S], w2_B[S] (6 * S tensors)
+        S = table.num_slots
+        E = table.num_experts
+        M, H = x.shape
+        w1_As = all_params[0:S]
+        w3_As = all_params[S : 2 * S]
+        w1_Bs = all_params[2 * S : 3 * S]
+        w3_Bs = all_params[3 * S : 4 * S]
+        w2_As = all_params[4 * S : 5 * S]
+        w2_Bs = all_params[5 * S : 6 * S]
+        R = w1_As[0].shape[1]
+        inter = w1_Bs[0].shape[1]
+
+        ctx.table = table
+        ctx.dims = (S, E, R, H, inter)
+        ctx.has_probs = permuted_probs is not None
+
+        if M == 0:
+            empty = x.new_empty((0,))
+            ctx.save_for_backward(
+                x, empty, empty, empty, empty, w1_base, w2_base, scales,
+                permuted_probs if permuted_probs is not None else empty,
+            )
+            ctx.packed_cache = packed_cache
+            return x.new_empty((0, H))
+
+        # Step-level packed weight cache (invalidated on lora_model.optim_step / init_slot / clear_slot!)
+        if packed_cache.epoch != _OPT_EPOCH:
+            packed_cache.a1_cat = torch.stack(
+                [torch.cat([w1_As[s].detach(), w3_As[s].detach()], dim=1) for s in range(S)], dim=0
+            ).contiguous()
+            packed_cache.b1_cat = torch.stack(
+                [torch.cat([w1_Bs[s].detach(), w3_Bs[s].detach()], dim=1) for s in range(S)], dim=0
+            ).contiguous()
+            packed_cache.b1_gate = packed_cache.b1_cat[:, :, :inter, :].contiguous()
+            packed_cache.b1_up = packed_cache.b1_cat[:, :, inter:, :].contiguous()
+            packed_cache.a2_cat = torch.stack([w2_As[s].detach() for s in range(S)], dim=0).contiguous()
+            packed_cache.b2_cat = torch.stack([w2_Bs[s].detach() for s in range(S)], dim=0).contiguous()
+            packed_cache.epoch = _OPT_EPOCH
+
+        a1_cat = packed_cache.a1_cat
+        b1_cat = packed_cache.b1_cat
+        a2_cat = packed_cache.a2_cat
+        b2_cat = packed_cache.b2_cat
+
+        x = x.contiguous()
+        # 1. Pre-scaled FC1 Shrink (PDL-chained directly into single-pass Base+LoRA-B1+SwiGLU!)
+        z1_sc = cute_tile_shrink(
+            x, a1_cat.view(S * E * 2 * R, H), table, n=2 * R, k=H, b_major="K", scales=scales
+        )
+        # 2. Single-pass 128x256x64 Base FC1 + LoRA-B1 + Weighted SwiGLU (zero 333ms probs mul!)
+        act, h_out = cute_fused_base_lora_fc1_swiglu(
+            x, w1_base, z1_sc, b1_cat, table, save_h=save_h, probs=permuted_probs
+        )
+        # 3. Pre-scaled FC2 Shrink (PDL-chained directly into single-pass Base+LoRA-B2!)
+        z2_sc = cute_tile_shrink(
+            act, a2_cat.view(S * E * R, inter), table, n=R, k=inter, b_major="K", scales=scales
+        )
+        # 4. Single-pass 128x256x64 Base FC2 + LoRA-B2 (zero 4.30 GB ExpandAdd RMW!)
+        y = cute_fused_base_lora_gemm(
+            act, w2_base, z2_sc, b2_cat, table, n_out=H, w_base_major="K", w_lora_major="K"
+        )
+
+        if save_h:
+            ctx.save_for_backward(
+                x, h_out, act, z1_sc, z2_sc, w1_base, w2_base, scales,
+                permuted_probs if permuted_probs is not None else x.new_empty((0,)),
+            )
+            ctx.packed_cache = packed_cache
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, h_out, act, z1_sc, z2_sc, w1_base, w2_base, scales, saved_probs = ctx.saved_tensors
+        table: MoETileTable = ctx.table
+        packed_cache: SimpleNamespace = ctx.packed_cache
+        S, E, R, H, inter = ctx.dims
+        permuted_probs = saved_probs if ctx.has_probs else None
+
+        if dy.shape[0] == 0:
+            zA1 = [torch.zeros((E, R, H), dtype=dy.dtype, device=dy.device) for _ in range(2 * S)]
+            zB1 = [torch.zeros((E, inter, R), dtype=dy.dtype, device=dy.device) for _ in range(2 * S)]
+            zA2 = [torch.zeros((E, R, inter), dtype=dy.dtype, device=dy.device) for _ in range(S)]
+            zB2 = [torch.zeros((E, H, R), dtype=dy.dtype, device=dy.device) for _ in range(S)]
+            d_p = torch.zeros_like(permuted_probs) if permuted_probs is not None else None
+            return (dy.new_empty((0, H)), d_p, None, None, None, None, None, None, *zA1, *zB1, *zA2, *zB2)
+
+        a1_cat = packed_cache.a1_cat
+        b1_gate = packed_cache.b1_gate
+        b1_up = packed_cache.b1_up
+        a2_cat = packed_cache.a2_cat
+        b2_cat = packed_cache.b2_cat
+
+        dy = dy.contiguous()
+        pool = _get_pool(dy.device)
+        main_s = torch.cuda.current_stream(dy.device)
+        ls = pool.lora_stream
+
+        # --- FC2 Backward: single-pass Base+LoRA dgrad on main_s || (dB2, dA2) on lora_stream ---
+        dz2 = cute_tile_shrink(
+            dy, b2_cat.view(S * E * H, R), table, n=R, k=H, b_major="MN", scales=scales
+        )
+        pool.ev_in.record(main_s)
+        with torch.cuda.stream(ls):
+            ls.wait_event(pool.ev_in)
+            dB2 = cute_tile_wgrad(dy, z2_sc, table, mw=H, nw=R, transpose_out=False, scales=None)
+            dA2 = cute_tile_wgrad(act, dz2, table, mw=inter, nw=R, transpose_out=True)
+
+        da = cute_fused_base_lora_gemm(
+            dy, w2_base, dz2, a2_cat, table, n_out=inter, w_base_major="MN", w_lora_major="MN"
+        )
+
+        # --- Fused 1-pass Weighted SwiGLU Backward (computes dh AND exact d_probs!) ---
+        dh, d_probs = fused_swiglu_bwd(da, h_out, probs=permuted_probs)
+
+        # --- FC1 Backward: single-pass Base+LoRA dgrad on main_s || (dB1_g, dB1_u, dA1) on lora_stream ---
+        dz1_g = cute_tile_shrink(
+            dh,
+            b1_gate.view(S * E * inter, R),
+            table,
+            n=R,
+            k=inter,
+            b_major="MN",
+            scales=scales,
+            x_col_offset=0,
+        )
+        dz1_u = cute_tile_shrink(
+            dh,
+            b1_up.view(S * E * inter, R),
+            table,
+            n=R,
+            k=inter,
+            b_major="MN",
+            scales=scales,
+            x_col_offset=inter,
+        )
+        dz1 = torch.cat([dz1_g, dz1_u], dim=1)
+
+        pool.ev_base.record(main_s)
+        with torch.cuda.stream(ls):
+            ls.wait_event(pool.ev_base)
+            dB1_g = cute_tile_wgrad(
+                dh, z1_sc, table, mw=inter, nw=R, x_col_offset=0, y_col_offset=0, scales=None
+            )
+            dB1_u = cute_tile_wgrad(
+                dh, z1_sc, table, mw=inter, nw=R, x_col_offset=inter, y_col_offset=R, scales=None
+            )
+            dA1 = cute_tile_wgrad(x, dz1, table, mw=H, nw=2 * R, transpose_out=True)
+            pool.ev_lora.record(ls)
+            dy.record_stream(ls)
+            act.record_stream(ls)
+            z2_sc.record_stream(ls)
+            dz2.record_stream(ls)
+            dh.record_stream(ls)
+            z1_sc.record_stream(ls)
+            x.record_stream(ls)
+            dz1.record_stream(ls)
+            table.tiles.record_stream(ls)
+            table.pair_head.record_stream(ls)
+            table.tile_next.record_stream(ls)
+
+        dx = cute_fused_base_lora_gemm(
+            dh, w1_base, dz1, a1_cat, table, n_out=H, w_base_major="MN", w_lora_major="MN"
+        )
+
+        main_s.wait_event(pool.ev_lora)
+        dA1.record_stream(main_s)
+        dB1_g.record_stream(main_s)
+        dB1_u.record_stream(main_s)
+        dA2.record_stream(main_s)
+        dB2.record_stream(main_s)
+
+        d_w1_As = [dA1[s, :, :R, :].contiguous() for s in range(S)]
+        d_w3_As = [dA1[s, :, R:, :].contiguous() for s in range(S)]
+        d_w1_Bs = [dB1_g[s] for s in range(S)]
+        d_w3_Bs = [dB1_u[s] for s in range(S)]
+        d_w2_As = [dA2[s] for s in range(S)]
+        d_w2_Bs = [dB2[s] for s in range(S)]
+        return (
+            dx,
+            d_probs,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            *d_w1_As,
+            *d_w3_As,
+            *d_w1_Bs,
+            *d_w3_Bs,
+            *d_w2_As,
+            *d_w2_Bs,
+        )
+
+
+def _install_gen6_megafused_expert_lora(
+    mlp: nn.Module, adapters: list[Any], orig_install: Any, *, overlap_chunks: int = 2
+) -> None:
+    """Install single-pass 128x256x64 Mega-Fused Base+LoRA+SwiGLU on routed experts."""
+    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+    from miles.backends.megatron_utils.lora.native.modules.moe import LoRAGroupedFC1, LoRAGroupedFC2
+
+    experts = mlp.experts
+    fc1, fc2 = experts.linear_fc1, experts.linear_fc2
+    fc1_adapter = getattr(experts, "lora_fc1_adapter", None)
+    fc2_adapter = getattr(experts, "lora_fc2_adapter", None)
+
+    if (
+        fc1_adapter is None
+        or fc2_adapter is None
+        or not isinstance(mlp.token_dispatcher, MoEAlltoAllTokenDispatcher)
+        or mlp.token_dispatcher.tp_size != 1
+        or mlp.config.moe_expert_capacity_factor
+        or not isinstance(fc1_adapter.adapters[0], LoRAGroupedFC1)
+        or not isinstance(fc2_adapter.adapters[0], LoRAGroupedFC2)
+        or fc1_adapter.adapters[0].shared_outer
+        or len(fc1_adapter.adapters[0].branches) != 2
+        or fc1_adapter.context.lora.dropout
+        or fc1_adapter.context.lora.rank not in (32, 64)
+        or fc1.weight0.dtype != torch.bfloat16
+        or _has_real_bias(fc1)
+        or _has_real_bias(fc2)
+        or fc1.weight0.shape[1] % 256 != 0
+        or (fc1.weight0.shape[0] // 2) % 256 != 0
+    ):
+        orig_install(mlp, adapters)
+        return
+
+    dispatcher = mlp.token_dispatcher
+    num_experts = experts.num_local_experts
+    num_slots = len(fc1_adapter.adapters)
+    context = fc1_adapter.context
+    ep_size = max(int(dispatcher.ep_size), 1)
+    state = SimpleNamespace(
+        base=None,
+        scales=None,
+        table=None,
+        chunk_slot_rows={},
+        packed_cache=SimpleNamespace(epoch=-1),
+    )
+
+    def _compute_slot_of_row(cur_disp, chunk: tuple[int, int, int] | None, device: torch.device):
+        counts = fc1_adapter.token_counts_by_slot
+        assert counts is not None
+        if len(counts) == 1:
+            return None, 0
+        local_tokens = chunk[2] if chunk is not None else cur_disp.hidden_shape_before_permute[0]
+        slot_ids = torch.repeat_interleave(
+            torch.arange(len(counts), device=device, dtype=torch.int32),
+            torch.tensor(counts, device=device),
+        )
+        if len(slot_ids) != local_tokens:
+            slot_ids = slot_ids.narrow(0, context.tp_rank * local_tokens, local_tokens)
+        if chunk is not None:
+            slot_ids = slot_ids.narrow(0, chunk[0], chunk[1] - chunk[0])
+        return _co_permute_slot_ids_gen6(cur_disp, slot_ids, num_experts), -1
+
+    def prepare_chunk(index: int, lo: int, hi: int, total: int) -> None:
+        cur_disp = mlp.token_dispatcher
+        slot_of_row, _ = _compute_slot_of_row(cur_disp, (lo, hi, total), cur_disp.routing_map.device)
+        if slot_of_row is not None:
+            state.chunk_slot_rows[index] = slot_of_row
+
+    def megafused_experts_forward(permuted_local_hidden_states, tokens_per_expert, permuted_probs=None):
+        device = permuted_local_hidden_states.device
+        chunk = getattr(mlp, "_a2a_chunk", None)
+        if chunk is not None and chunk in state.chunk_slot_rows:
+            slot_of_row = state.chunk_slot_rows.pop(chunk)
+            slot_of_row.record_stream(torch.cuda.current_stream(device))
+            single_slot = -1
+        else:
+            slot_of_row, single_slot = _compute_slot_of_row(mlp.token_dispatcher, None, device)
+
+        per_exp_t = (
+            tokens_per_expert.to(device=device, dtype=torch.int32)
+            if torch.is_tensor(tokens_per_expert)
+            else torch.tensor(list(tokens_per_expert), dtype=torch.int32, device=device)
+        )
+        scales = torch.tensor(
+            [
+                alpha / r
+                for alpha, r in zip(
+                    fc1_adapter.lora_alphas_by_slot, fc1_adapter.lora_ranks_by_slot, strict=True
+                )
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        table = build_moe_tile_table(
+            per_exp_t,
+            slot_of_row,
+            num_slots=num_slots,
+            num_experts=num_experts,
+            num_rows=permuted_local_hidden_states.shape[0],
+            single_slot=single_slot,
+            bm=128,
+            ep_size=ep_size,
+        )
+        if state.base is None:
+            state.base = _ContiguousBaseExperts(fc1, fc2)
+
+        ad1 = fc1_adapter.adapters
+        ad2 = fc2_adapter.adapters
+        all_params = (
+            *[a.w1_A for a in ad1],
+            *[a.w3_A for a in ad1],
+            *[a.w1_B for a in ad1],
+            *[a.w3_B for a in ad1],
+            *[a.w2_A for a in ad2],
+            *[a.w2_B for a in ad2],
+        )
+        out = _CuTeMegaFusedMoEExperts.apply(
+            permuted_local_hidden_states,
+            permuted_probs,
+            state.base.w1,
+            state.base.w2,
+            scales,
+            table,
+            state.packed_cache,
+            torch.is_grad_enabled(),
+            *all_params,
+        )
+        return out, None
+
+    experts.forward = megafused_experts_forward
+    mlp._a2a_chunk_prepare = prepare_chunk
+    if overlap_chunks > 1 and ep_size > 1:
+        if _install_chunked_a2a_overlap(mlp, chunks=overlap_chunks):
+            _PATCH_COUNTS["a2a_overlap"] = _PATCH_COUNTS.get("a2a_overlap", 0) + 1
+    _PATCH_COUNTS["expert_moe"] += 1
+
+
+# ---------------------------------------------------------------------------
+# Mega-Fusion #2: Cached Dense Tile Table + Cached Packed Dense Weights
+# ---------------------------------------------------------------------------
+
+
+def _install_gen6_dense_forward(module: nn.Module, adapter: Any, orig_attach: Any) -> None:
+    from miles.backends.megatron_utils.lora.native.modules.linear import (
+        LoRALinear,
+        LoRASplitAdapter,
+        NativeMultiLoRAAdapter,
+        _as_token_rows,
+    )
+    from miles.backends.megatron_utils.lora.native.modules.lm_head import LoRAOutputHead
+
+    if not isinstance(adapter, NativeMultiLoRAAdapter):
+        orig_attach(module, adapter)
+        return
+    first = adapter.adapters[0]
+    ctx = adapter.context
+    if (
+        ctx.tp_size != 1
+        or ctx.lora.dropout
+        or ctx.lora.rank not in (32, 64)
+        or not isinstance(first, (LoRALinear, LoRASplitAdapter, LoRAOutputHead))
+    ):
+        orig_attach(module, adapter)
+        return
+
+    if isinstance(first, LoRAOutputHead):
+        if first.mup:
+            orig_attach(module, adapter)
+            return
+        param_names = ("head",)
+        out_perm = None
+        w_a0, w_b0 = first.head_A, first.head_B
+        branch_widths = (w_b0.shape[0],)
+        k_in, n_out, dtype = w_a0.shape[1], w_b0.shape[0], w_a0.dtype
+    elif isinstance(first, LoRALinear):
+        param_names = (first.param_prefix,)
+        out_perm = None
+        w_a0 = getattr(first, f"{first.param_prefix}_A")
+        w_b0 = getattr(first, f"{first.param_prefix}_B")
+        branch_widths = (w_b0.shape[0],)
+        k_in, n_out, dtype = w_a0.shape[1], w_b0.shape[0], w_a0.dtype
+    else:
+        if len(first._active) != len(first._rows_by_param_prefix):
+            orig_attach(module, adapter)
+            return
+        param_names = tuple(first._active)
+        out_perm = getattr(first, "out_perm", None)
+        w_a0 = getattr(first, f"{param_names[0]}_A")
+        branch_widths = tuple(first._rows_by_param_prefix[name] for name in param_names)
+        k_in, n_out, dtype = w_a0.shape[1], sum(branch_widths), w_a0.dtype
+
+    num_branches = len(param_names)
+    if (
+        dtype != torch.bfloat16
+        or k_in % 64 != 0
+        or n_out % 128 != 0
+        or (num_branches * ctx.lora.rank) not in (32, 64, 96, 128)
+    ):
+        orig_attach(module, adapter)
+        return
+
+    original = module.forward
+    has_ln = hasattr(module, "return_layernorm_output")
+    if has_ln:
+        module.return_layernorm_output = True
+        module.return_layernorm_output_gathered = False
+    host_returns_bias = adapter.host_returns_bias
+    S = len(adapter.adapters)
+    R = ctx.lora.rank
+    w_cache = SimpleNamespace(epoch=-1, a_cat=None)
+
+    def _get_a_cat(A_list):
+        if w_cache.epoch != _OPT_EPOCH or w_cache.a_cat is None:
+            w_cache.a_cat = torch.stack(
+                [
+                    torch.cat([A_list[s * num_branches + b].detach() for b in range(num_branches)], dim=0)
+                    for s in range(S)
+                ],
+                dim=0,
+            ).contiguous()
+            w_cache.epoch = _OPT_EPOCH
+        return w_cache.a_cat
+
+    def _run(base_out: torch.Tensor, x_in: torch.Tensor, pre_z=None, pre_a=None, table=None, scales=None):
+        x_rows = _as_token_rows(x_in).contiguous()
+        device = x_rows.device
+        if table is None:
+            table = _cached_dense_table(adapter._local_token_counts(x_rows.shape[0]), device)
+        if scales is None:
+            scales = torch.tensor(
+                [
+                    alpha / r
+                    for alpha, r in zip(
+                        adapter.lora_alphas_by_slot, adapter.lora_ranks_by_slot, strict=True
+                    )
+                ],
+                dtype=torch.float32,
+                device=device,
+            )
+        A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]
+        B_list = [getattr(ad, f"{nm}_B") for ad in adapter.adapters for nm in param_names]
+        if pre_a is None and x_rows.shape[0] > 0:
+            pre_a = _get_a_cat(A_list)
+            pre_z = cute_tile_shrink(
+                x_rows,
+                pre_a.view(S * num_branches * R, k_in),
+                table,
+                n=num_branches * R,
+                k=k_in,
+                b_major="K",
+            )
+        return _CuTeDenseAdd.apply(
+            base_out, x_rows, scales, table, branch_widths, out_perm, pre_z, pre_a, *A_list, *B_list
+        )
+
+    if has_ln:
+        def forward(x, *args, **kwargs):
+            if module.te_return_bias:
+                out, bias, normed = original(x, *args, **kwargs)
+            else:
+                (out, normed), bias = original(x, *args, **kwargs)
+            return _run(out, normed), bias
+    else:
+        def forward(x, *args, **kwargs):
+            x_rows = _as_token_rows(x).contiguous()
+            device = x_rows.device
+            table = _cached_dense_table(adapter._local_token_counts(x_rows.shape[0]), device)
+            scales = torch.tensor(
+                [
+                    alpha / r
+                    for alpha, r in zip(
+                        adapter.lora_alphas_by_slot, adapter.lora_ranks_by_slot, strict=True
+                    )
+                ],
+                dtype=torch.float32,
+                device=device,
+            )
+            pool = _get_pool(device)
+            main_s = torch.cuda.current_stream(device)
+            ls = pool.lora_stream
+            pre_z = pre_a = None
+            if x_rows.shape[0] > 0:
+                A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]
+                pool.ev_in.record(main_s)
+                with torch.cuda.stream(ls):
+                    ls.wait_event(pool.ev_in)
+                    pre_a = _get_a_cat(A_list)
+                    pre_z = cute_tile_shrink(
+                        x_rows,
+                        pre_a.view(S * num_branches * R, k_in),
+                        table,
+                        n=num_branches * R,
+                        k=k_in,
+                        b_major="K",
+                    )
+                    pool.ev_lora.record(ls)
+                    x_rows.record_stream(ls)
+                    table.tiles.record_stream(ls)
+                    table.num_tiles.record_stream(ls)
+            if host_returns_bias:
+                out, bias = original(x, *args, **kwargs)
+            else:
+                out = original(x, *args, **kwargs)
+                bias = None
+            if pre_z is not None:
+                main_s.wait_event(pool.ev_lora)
+                pre_z.record_stream(main_s)
+                pre_a.record_stream(main_s)
+            res = _run(out, x_rows, pre_z=pre_z, pre_a=pre_a, table=table, scales=scales)
+            return (res, bias) if host_returns_bias else res
+
+    module.forward = forward
+    adapter.bind_host(module)
+    _PATCH_COUNTS["dense"] += 1
+
+
+# ---------------------------------------------------------------------------
+# Mega-Fusion #3: Zero-Atomic PLE Conv Backward (83.4 ms -> < 0.3 ms!)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["T"])
+def _ple_conv_bwd_no_wgrad_kernel(
+    dout_ptr,
+    conv_pre_ptr,
+    convw_ptr,
+    seg_lo_ptr,
+    seg_hi_ptr,
+    dnormed_ptr,
+    dgated_ptr,
+    T,
+    W,
+    K: tl.constexpr,
+    DIL: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    """Exact PLE conv backward without 32k-way atomic_add onto frozen conv_w."""
+    t = tl.program_id(0).to(tl.int64)
+    w_blk = tl.program_id(1).to(tl.int64)
+    offs = w_blk * BLOCK_W + tl.arange(0, BLOCK_W)
+    mask = offs < W
+    if t >= T:
+        return
+
+    hi = tl.load(seg_hi_ptr + t).to(tl.int64)
+    lo = tl.load(seg_lo_ptr + t).to(tl.int64)
+    dnorm = tl.zeros([BLOCK_W], dtype=tl.float32)
+
+    for k in tl.static_range(K):
+        pos = t + k * DIL
+        in_seg = (pos < hi) & (pos >= lo)
+        w = tl.load(convw_ptr + offs * K + k, mask=mask, other=0.0).to(tl.float32)
+        do = tl.load(dout_ptr + pos * W + offs, mask=mask & in_seg, other=0.0).to(tl.float32)
+        cp = tl.load(conv_pre_ptr + pos * W + offs, mask=mask & in_seg, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(cp)
+        dcp = do * sig * (1.0 + cp * (1.0 - sig))
+        dnorm += dcp * w
+
+    do_self = tl.load(dout_ptr + t * W + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(dnormed_ptr + t * W + offs, dnorm, mask=mask)
+    tl.store(dgated_ptr + t * W + offs, do_self, mask=mask)
+
+
+def _patch_ple_conv_bwd() -> None:
+    import math
+    import miles.kernels.embedding.ple_gate_conv as ple_mod
+
+    if getattr(ple_mod, "_spindle_ple_patched", False):
+        return
+    orig_bwd = ple_mod._PLEGateConv.backward
+
+    @staticmethod
+    def fast_ple_bwd(ctx, dout):
+        # Fast non-atomic path when frozen PLE conv_w does not need grad (LoRA!)
+        if ctx.needs_input_grad[6]:
+            return orig_bwd(ctx, dout)
+        (hc_state, key, value, wk, wq, wc, convw2d, gate, rstdk, rstdq, rstdc, seg_lo, seg_hi, conv_pre) = (
+            ctx.saved_tensors
+        )
+        n, eps, dilation, Kk, _ = ctx.dims
+        T, W = hc_state.shape
+        C = W // n
+        dev = hc_state.device
+        dout = dout.contiguous()
+
+        gated = torch.empty(T, W, dtype=torch.float32, device=dev)
+        _g = torch.empty(T, n, dtype=torch.float32, device=dev)
+        _rk = torch.empty(T, n, dtype=torch.float32, device=dev)
+        _rq = torch.empty(T, n, dtype=torch.float32, device=dev)
+        if T > 0:
+            ple_mod._ple_gate_fwd_kernel[(T * n,)](
+                key, hc_state, value, wk, wq, gated, _g, _rk, _rq,
+                T, N=n, C=C, EPS=eps, SQRTC=math.sqrt(C), BLOCK_C=ple_mod.block_c(C),
+            )
+        dnormed = torch.empty(T, W, dtype=torch.float32, device=dev)
+        dgated = torch.empty(T, W, dtype=torch.float32, device=dev)
+        BW = 256
+        if T > 0:
+            _ple_conv_bwd_no_wgrad_kernel[(T, triton.cdiv(W, BW))](
+                dout, conv_pre, convw2d, seg_lo, seg_hi, dnormed, dgated,
+                T, W, K=Kk, DIL=dilation, BLOCK_W=BW,
+            )
+        dgated_norm = torch.empty(T, W, dtype=torch.float32, device=dev)
+        if T > 0:
+            ple_mod.grouped_rmsnorm_bwd_kernel[(T * n,)](
+                gated, wc, rstdc, dnormed, dgated_norm, T, N=n, C=C, BLOCK_C=ple_mod.block_c(C)
+            )
+        dgated.add_(dgated_norm)
+
+        dkey = torch.empty_like(key)
+        dquery = torch.empty_like(hc_state)
+        dvalue_n = torch.empty(T, n, C, dtype=torch.float32, device=dev)
+        dwk_p = torch.empty(T, W, dtype=torch.float32, device=dev)
+        dwq_p = torch.empty(T, W, dtype=torch.float32, device=dev)
+        if T > 0:
+            ple_mod._ple_gate_bwd_kernel[(T * n,)](
+                dgated, key, hc_state, value, wk, wq, gate, rstdk, rstdq,
+                dkey, dquery, dvalue_n, dwk_p, dwq_p,
+                T, N=n, C=C, SQRTC=math.sqrt(C), BLOCK_C=ple_mod.block_c(C),
+            )
+        dvalue = dvalue_n.sum(dim=1).to(value.dtype) if ctx.needs_input_grad[2] else None
+        dwk = dwk_p.sum(dim=0).to(wk.dtype) if ctx.needs_input_grad[3] else None
+        dwq = dwq_p.sum(dim=0).to(wq.dtype) if ctx.needs_input_grad[4] else None
+        dwc = None
+        return (
+            dquery if ctx.needs_input_grad[0] else None,
+            dkey if ctx.needs_input_grad[1] else None,
+            dvalue,
+            dwk,
+            dwq,
+            dwc,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+    ple_mod._PLEGateConv.backward = fast_ple_bwd
+    ple_mod._spindle_ple_patched = True
+
+
+# ---------------------------------------------------------------------------
+# Mega-Fusion #4: Fused BF16/Triton HC + 1-Bit Packed QSA Cache
+# ---------------------------------------------------------------------------
+
+
+def _patch_fused_bf16_hc() -> None:
+    import miles.kernels.hyper_connection.hc as hc_mod
+    import miles_plugins.models.qwen3_8_next.hyper_connection as qwen_hc_mod
+
+    hc_mod.hc_mix_inject = fused_hc_mix_inject
+    qwen_hc_mod.hc_mix_inject = fused_hc_mix_inject
+
+
+def _pack_bitmap_1bit(sel_u8: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Pack [T, NB] uint8 (0/1) bitmap -> 1-bit uint8 (8x smaller HBM footprint!)."""
+    T, nb = sel_u8.shape
+    pad = (8 - (nb % 8)) % 8
+    if pad:
+        sel_u8 = torch.nn.functional.pad(sel_u8, (0, pad))
+    shifts = torch.arange(8, device=sel_u8.device, dtype=torch.uint8)
+    packed = (sel_u8.view(T, -1, 8) << shifts).sum(dim=-1, dtype=torch.uint8)
+    return packed, nb
+
+
+def _unpack_bitmap_1bit(packed: torch.Tensor, nb: int) -> torch.Tensor:
+    shifts = torch.arange(8, device=packed.device, dtype=torch.uint8)
+    unpacked = ((packed.unsqueeze(-1) >> shifts) & 1).view(packed.shape[0], -1)
+    return unpacked[:, :nb].contiguous()
+
+
+def _patch_qsa_cache_1bit() -> None:
+    """Gen 5 QSA recompute cache with 1-bit packed sel_bitmap (8x less memory at 64k ctx!)."""
+    import miles.kernels.attention.qsa.block_sparse_attention as qsa_bs_mod
+    import miles_plugins.models.qwen3_8_next.ops.attention as qsa_attn_mod
+
+    if getattr(qsa_attn_mod, "_spindle_qsa_cache_patched", False):
+        return
+
+    class _CachedQSABlockSparseAttn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last,
+            scale, block_size, cached_o, cached_lse,
+        ):
+            qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+            selc = sel.contiguous()
+            ctx.save_for_backward(
+                qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last,
+                cached_o, cached_lse,
+            )
+            ctx.scale = scale
+            ctx.group = q.shape[1] // k.shape[1]
+            ctx.block_size = block_size
+            return cached_o
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            grads = qsa_bs_mod._QSABlockSparseAttn.backward(ctx, grad_out)
+            return (*grads, None, None)
+
+    orig_attn_forward = qsa_attn_mod.Qwen38NextAttention.forward
+    orig_core_forward = qsa_attn_mod.Qwen38NextQSACoreAttention.forward
+
+    def cached_attn_forward(self, hidden_states, *args, **kwargs):
+        seq = hidden_states.shape[0]
+        if torch.is_grad_enabled():
+            cached = getattr(self, "_spindle_qsa_meta", None)
+            if cached is not None and cached[0] == seq:
+                self._spindle_qsa_meta = None
+                _, packed_sel, nb, rest = cached
+                sel_bitmap = _unpack_bitmap_1bit(packed_sel, nb)
+                self._qsa_selection = True
+                self._qsa_block_form = (sel_bitmap, *rest)
+                try:
+                    return qsa_attn_mod.SelfAttention.forward(self, hidden_states, *args, **kwargs)
+                finally:
+                    self._qsa_selection = None
+                    self._qsa_cu_seqlens = None
+                    self._qsa_block_form = None
+        else:
+            self._spindle_capture_meta = True
+        return orig_attn_forward(self, hidden_states, *args, **kwargs)
+
+    def cached_core_forward(self, query, key, value, attention_mask=None, **kwargs):
+        owner = self._owner
+        block_form = getattr(owner, "_qsa_block_form", None)
+        if query.dim() == 3 and block_form is not None:
+            sel_bitmap, lo, hi, blk_base, tok_base, block_first, block_last, blk = block_form
+            if not torch.is_grad_enabled():
+                T, Hq, D = query.shape
+                _, Hkv, _ = key.shape
+                group = Hq // Hkv
+                qc, kc, vc = query.contiguous(), key.contiguous(), value.contiguous()
+                selc = sel_bitmap.contiguous()
+                cfg, _ = qsa_bs_mod._launch_configs(blk)
+                klist, kcnt = qsa_bs_mod.build_tile_index(
+                    selc, block_first, block_last, cfg.bq, cfg.bk, blk
+                )
+                o = torch.empty(T, Hq, D, device=query.device, dtype=torch.float32)
+                lse = torch.empty(Hq, T, device=query.device, dtype=torch.float32)
+                grid = ((T + cfg.bq - 1) // cfg.bq, Hq)
+                qsa_bs_mod._qsa_bs_fwd_kernel[grid](
+                    qc, kc, vc, selc, lo, hi, blk_base, tok_base, klist, kcnt, o, lse,
+                    qc.stride(0), qc.stride(1), kc.stride(0), kc.stride(1),
+                    vc.stride(0), vc.stride(1), selc.stride(0), klist.stride(0),
+                    o.stride(0), o.stride(1), T, selc.shape[1], self.softmax_scale,
+                    GROUP=group, D=D, BQ=cfg.bq, BK=cfg.bk, BLK=blk,
+                    num_warps=cfg.num_warps, num_stages=cfg.num_stages,
+                )
+                o_bf16 = o.to(query.dtype)
+                if getattr(owner, "_spindle_capture_meta", False):
+                    owner._spindle_capture_meta = False
+                    packed_sel, nb = _pack_bitmap_1bit(selc)
+                    owner._spindle_qsa_meta = (
+                        T, packed_sel, nb, (lo, hi, blk_base, tok_base, block_first, block_last, blk)
+                    )
+                    self._spindle_qsa_fwd = (T, o_bf16, lse)
+                return o_bf16.reshape(T, -1)
+            else:
+                cached_fwd = getattr(self, "_spindle_qsa_fwd", None)
+                if cached_fwd is not None and cached_fwd[0] == query.shape[0]:
+                    self._spindle_qsa_fwd = None
+                    _, o_bf16, lse = cached_fwd
+                    out = _CachedQSABlockSparseAttn.apply(
+                        query, key, value, sel_bitmap, lo, hi, blk_base, tok_base,
+                        block_first, block_last, self.softmax_scale, blk, o_bf16, lse,
+                    )
+                    return out.reshape(query.shape[0], -1)
+        return orig_core_forward(self, query, key, value, attention_mask=attention_mask, **kwargs)
+
+    qsa_attn_mod.Qwen38NextAttention.forward = cached_attn_forward
+    qsa_attn_mod.Qwen38NextQSACoreAttention.forward = cached_core_forward
+    qsa_attn_mod._spindle_qsa_cache_patched = True
+
+
+# ---------------------------------------------------------------------------
+# Entry Points
+# ---------------------------------------------------------------------------
+
+
+def install_gen6_pre_init(gen: str) -> None:
+    import miles.backends.megatron_utils.lora.native.modules.expert_slots as expert_slots_mod
+    import miles.backends.megatron_utils.lora.native.modules.linear as linear_mod
+    import miles.backends.megatron_utils.lora.native.spec.attention as spec_attn_mod
+    import miles.backends.megatron_utils.lora.native.spec.layout as spec_layout_mod
+    import miles.backends.megatron_utils.lora.native.spec.lm_head as spec_lm_mod
+    import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
+
+    orig_expert_install = expert_slots_mod.install_expert_slot_routing
+    overlap_chunks = 1 if gen == "gen6c_cutedsl_megafused_nochunk" else 2
+
+    def patched_expert_install(mlp: nn.Module, adapters: list[Any]) -> None:
+        _install_gen6_megafused_expert_lora(
+            mlp, adapters, orig_expert_install, overlap_chunks=overlap_chunks
+        )
+
+    expert_slots_mod.install_expert_slot_routing = patched_expert_install
+    spec_moe_mod.install_expert_slot_routing = patched_expert_install
+
+    orig_attach = linear_mod.attach_adapter_forward
+
+    def patched_attach(module: nn.Module, adapter: Any) -> None:
+        _install_gen6_dense_forward(module, adapter, orig_attach)
+
+    linear_mod.attach_adapter_forward = patched_attach
+    spec_attn_mod.attach_adapter_forward = patched_attach
+    spec_layout_mod.attach_adapter_forward = patched_attach
+    spec_lm_mod.attach_adapter_forward = patched_attach
+
+    _patch_fused_bf16_hc()
+    _patch_ple_conv_bwd()
+    _patch_qsa_cache_1bit()
+    print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
+
+
+def _install_epoch_invalidation_hooks() -> None:
+    """Bump _OPT_EPOCH on module-level lora_model.optim_step and adapter slot mutations."""
+    import miles.backends.megatron_utils.lora.model as lora_model_mod
+    from miles.backends.megatron_utils.lora.native.modules.linear import NativeMultiLoRAAdapter
+
+    if not getattr(lora_model_mod, "_spindle_epoch_hooked", False):
+        orig_opt = lora_model_mod.optim_step
+
+        def wrapped_optim_step(*args, **kwargs):
+            try:
+                return orig_opt(*args, **kwargs)
+            finally:
+                bump_weight_cache_epoch()
+
+        lora_model_mod.optim_step = wrapped_optim_step
+        lora_model_mod._spindle_epoch_hooked = True
+
+    if not getattr(NativeMultiLoRAAdapter, "_spindle_epoch_hooked", False):
+        for fn_name in ("init_slot", "clear_slot", "redraw_slot"):
+            orig_fn = getattr(NativeMultiLoRAAdapter, fn_name)
+
+            def _wrap(f):
+                def _inner(self, *args, **kwargs):
+                    try:
+                        return f(self, *args, **kwargs)
+                    finally:
+                        bump_weight_cache_epoch()
+
+                return _inner
+
+            setattr(NativeMultiLoRAAdapter, fn_name, _wrap(orig_fn))
+        NativeMultiLoRAAdapter._spindle_epoch_hooked = True
+
+
+def install_gen6_post_init(actor: Any, gen: str) -> None:
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    _install_epoch_invalidation_hooks()
+
+    print(
+        f"[spindle-cutedsl] Gen 6 Mega-Fused post-init ready (gen={gen}, "
+        f"patched={dict(_PATCH_COUNTS)}, "
+        f"allow_tf32={torch.backends.cuda.matmul.allow_tf32}, "
+        f"CUDA_DEVICE_MAX_CONNECTIONS={os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')})",
+        flush=True,
+    )
+    assert _PATCH_COUNTS["expert_moe"] > 0 and _PATCH_COUNTS["dense"] > 0

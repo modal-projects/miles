@@ -39,6 +39,7 @@ SUPPORTED_GENERATIONS = frozenset(
         "gen3_cutedsl_hc_tf32",
         "gen4_cutedsl_system",
         "gen5_cutedsl_qsa_cache",
+        "gen6_cutedsl_megafused",
     }
 )
 
@@ -1420,6 +1421,13 @@ def _patch_qsa_recompute_cache() -> None:
 
 def install_miles_patches(gen: str) -> None:
     """Install monkeypatches on Miles native multi-LoRA attachment hooks for `gen`."""
+    if gen == "gen6_cutedsl_megafused":
+        from miles.backends.megatron_utils.lora.native.modules.gen6_megafused import (
+            install_gen6_pre_init,
+        )
+
+        install_gen6_pre_init(gen)
+        return
     import miles.backends.megatron_utils.lora.native.modules.expert_slots as expert_slots_mod
     import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
 
@@ -1467,6 +1475,13 @@ def install_miles_patches(gen: str) -> None:
 
 def install_post_init(actor: Any, gen: str) -> None:
     """Post-init hook after Megatron/Miles initialize() (re-assert TF32 if enabled)."""
+    if gen == "gen6_cutedsl_megafused":
+        from miles.backends.megatron_utils.lora.native.modules.gen6_megafused import (
+            install_gen6_post_init,
+        )
+
+        install_gen6_post_init(actor, gen)
+        return
     if gen in ("gen3_cutedsl_hc_tf32", "gen4_cutedsl_system", "gen5_cutedsl_qsa_cache"):
         # Megatron's initialize_megatron(deterministic_mode=True) can reset allow_tf32;
         # re-assert TF32 after init just like DeepSeek-V4 does on attention construction.
