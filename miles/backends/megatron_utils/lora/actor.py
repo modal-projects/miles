@@ -18,6 +18,21 @@ from miles.utils.tracking_utils.structured_log import with_logs
 
 
 class MultiLoRATrainRayActor(MegatronTrainRayActor):
+    def init(self, args, role, *extra_args, **kwargs):
+        from miles.backends.megatron_utils.lora.native.modules.cutedsl_multilora import (
+            active_generation,
+            install_miles_patches,
+            install_post_init,
+        )
+
+        gen = active_generation()
+        if gen is not None:
+            install_miles_patches(gen)
+        result = super().init(args, role, *extra_args, **kwargs)
+        if gen is not None:
+            install_post_init(self, gen)
+        return result
+
     def _init_training_state(self) -> None:
         self.slot_optimizers: dict[int, SlotOptimizer] = {}
         self._init_weight_updater_and_publisher(update_weights=False, publish_snapshots=True)
