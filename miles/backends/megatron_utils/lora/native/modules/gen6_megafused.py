@@ -315,11 +315,23 @@ class _CuTeMegaFusedMoEExperts(torch.autograd.Function):
 
 
 def _install_gen6_megafused_expert_lora(
-    mlp: nn.Module, adapters: list[Any], orig_install: Any, *, overlap_chunks: int = 2
+    mlp: nn.Module,
+    adapters: list[Any],
+    orig_install: Any,
+    *,
+    overlap_chunks: int = 2,
+    use_deepep: bool = False,
 ) -> None:
     """Install single-pass 128x256x64 Mega-Fused Base+LoRA+SwiGLU on routed experts."""
-    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+    from megatron.core.transformer.moe.token_dispatcher import (
+        MoEAlltoAllTokenDispatcher,
+        MoEFlexTokenDispatcher,
+    )
     from miles.backends.megatron_utils.lora.native.modules.moe import LoRAGroupedFC1, LoRAGroupedFC2
+    from miles.kernels.lora.deepep_multilora import (
+        compute_deepep_slot_of_row,
+        upgrade_mlp_to_deepep_flex,
+    )
 
     experts = mlp.experts
     fc1, fc2 = experts.linear_fc1, experts.linear_fc2
@@ -329,7 +341,7 @@ def _install_gen6_megafused_expert_lora(
     if (
         fc1_adapter is None
         or fc2_adapter is None
-        or not isinstance(mlp.token_dispatcher, MoEAlltoAllTokenDispatcher)
+        or not isinstance(mlp.token_dispatcher, (MoEAlltoAllTokenDispatcher, MoEFlexTokenDispatcher))
         or mlp.token_dispatcher.tp_size != 1
         or mlp.config.moe_expert_capacity_factor
         or not isinstance(fc1_adapter.adapters[0], LoRAGroupedFC1)
@@ -347,6 +359,10 @@ def _install_gen6_megafused_expert_lora(
         orig_install(mlp, adapters)
         return
 
+    using_deepep = False
+    if use_deepep:
+        using_deepep = upgrade_mlp_to_deepep_flex(mlp, num_sms=128)
+
     dispatcher = mlp.token_dispatcher
     num_experts = experts.num_local_experts
     num_slots = len(fc1_adapter.adapters)
@@ -363,6 +379,8 @@ def _install_gen6_megafused_expert_lora(
     def _compute_slot_of_row(cur_disp, chunk: tuple[int, int, int] | None, device: torch.device):
         counts = fc1_adapter.token_counts_by_slot
         assert counts is not None
+        if isinstance(cur_disp, MoEFlexTokenDispatcher):
+            return compute_deepep_slot_of_row(cur_disp, counts, device, extract_slot_ids_fused)
         if len(counts) == 1:
             return None, 0
         local_tokens = chunk[2] if chunk is not None else cur_disp.hidden_shape_before_permute[0]
@@ -445,7 +463,9 @@ def _install_gen6_megafused_expert_lora(
 
     experts.forward = megafused_experts_forward
     mlp._a2a_chunk_prepare = prepare_chunk
-    if overlap_chunks > 1 and ep_size > 1:
+    if using_deepep:
+        _PATCH_COUNTS["deepep"] = _PATCH_COUNTS.get("deepep", 0) + 1
+    elif overlap_chunks > 1 and ep_size > 1:
         if _install_chunked_a2a_overlap(mlp, chunks=overlap_chunks):
             _PATCH_COUNTS["a2a_overlap"] = _PATCH_COUNTS.get("a2a_overlap", 0) + 1
     _PATCH_COUNTS["expert_moe"] += 1
@@ -1039,11 +1059,12 @@ def install_gen6_pre_init(gen: str) -> None:
     import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
 
     orig_expert_install = expert_slots_mod.install_expert_slot_routing
-    overlap_chunks = 1 if gen == "gen6c_cutedsl_megafused_nochunk" else 2
+    use_deepep = gen == "gen8_cutedsl_deepep"
+    overlap_chunks = 1 if (gen == "gen6c_cutedsl_megafused_nochunk" or use_deepep) else 2
 
     def patched_expert_install(mlp: nn.Module, adapters: list[Any]) -> None:
         _install_gen6_megafused_expert_lora(
-            mlp, adapters, orig_expert_install, overlap_chunks=overlap_chunks
+            mlp, adapters, orig_expert_install, overlap_chunks=overlap_chunks, use_deepep=use_deepep
         )
 
     expert_slots_mod.install_expert_slot_routing = patched_expert_install
@@ -1061,9 +1082,10 @@ def install_gen6_pre_init(gen: str) -> None:
 
     _patch_fused_bf16_hc()
     _patch_ple_conv_bwd()
-    if gen == "gen7_cutedsl_fast_qsa":
+    if gen in ("gen7_cutedsl_fast_qsa", "gen8_cutedsl_deepep"):
         _patch_qsa_fa4_2cta()
-        print(f"[spindle-cutedsl] Installed Gen 7 Mega-Fused + SM100 2-CTA QSA patches (gen={gen})", flush=True)
+        tag = "Gen 8 Mega-Fused + SM100 2-CTA QSA + DeepEP" if use_deepep else "Gen 7 Mega-Fused + SM100 2-CTA QSA"
+        print(f"[spindle-cutedsl] Installed {tag} patches (gen={gen})", flush=True)
     else:
         _patch_qsa_cache_1bit()
         print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
