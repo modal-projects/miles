@@ -891,6 +891,140 @@ def _patch_qsa_cache_1bit() -> None:
     qsa_attn_mod._spindle_qsa_cache_patched = True
 
 
+def _patch_qsa_fa4_2cta() -> None:
+    """Gen 7: SM100 2-CTA hd=256 QSA attention + direct-from-selection bitmask + recompute cache."""
+    import miles_plugins.models.qwen3_8_next.ops.attention as qsa_attn_mod
+    from miles.kernels.attention.qsa.cutedsl_fa4_qsa import (
+        fast_qsa_indexer_bitmask,
+        is_fa4_qsa_supported,
+        qsa_fa4_2cta_attention,
+        qsa_fa4_2cta_fwd,
+    )
+
+    if getattr(qsa_attn_mod, "_spindle_qsa_fa4_patched", False):
+        return
+
+    orig_attn_forward = qsa_attn_mod.Qwen38NextAttention.forward
+    orig_core_forward = qsa_attn_mod.Qwen38NextQSACoreAttention.forward
+
+    def fast_qsa_attn_forward(self, hidden_states, *args, **kwargs):
+        if not is_fa4_qsa_supported(
+            self.config.kv_channels, self.compress_ratio, hidden_states.dtype, hidden_states.device
+        ):
+            return orig_attn_forward(self, hidden_states, *args, **kwargs)
+
+        seq = hidden_states.shape[0]
+        if torch.is_grad_enabled():
+            cached = getattr(self, "_spindle_qsa_fa4_meta", None)
+            if cached is not None and cached[0] == seq:
+                self._spindle_qsa_fa4_meta = None
+                _, psel_u32, cu_i32, cu_kb, max_seqlen = cached
+                self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
+                self._qsa_selection = True
+                try:
+                    return qsa_attn_mod.SelfAttention.forward(self, hidden_states, *args, **kwargs)
+                finally:
+                    self._spindle_qsa_fa4 = None
+                    self._qsa_selection = None
+                    self._qsa_cu_seqlens = None
+                    self._qsa_block_form = None
+
+        packed = kwargs.get("packed_seq_params")
+        indexer_states = hidden_states
+        if getattr(self.config, "sequence_parallel", False):
+            if qsa_attn_mod.get_tensor_model_parallel_world_size() > 1:
+                with torch.no_grad():
+                    indexer_states = qsa_attn_mod.gather_from_sequence_parallel_region(
+                        hidden_states,
+                        tensor_parallel_output_grad=False,
+                        group=qsa_attn_mod.get_tensor_model_parallel_group(),
+                    )
+        if packed is not None:
+            cu = getattr(packed, "cu_seqlens_q", None)
+            if cu is None:
+                return orig_attn_forward(self, hidden_states, *args, **kwargs)
+            cu_i32 = cu.to(torch.int32).contiguous()
+            positions = qsa_attn_mod.packed_positions(cu_i32, seq)
+            max_sq = getattr(packed, "max_seqlen_q", None)
+            if isinstance(max_sq, int) and max_sq > 0:
+                max_seqlen = max_sq
+            elif cu_i32.numel() == 2:
+                max_seqlen = seq
+            else:
+                max_seqlen = int((cu_i32[1:] - cu_i32[:-1]).max().item())
+            self._qsa_cu_seqlens = cu_i32
+        else:
+            cu_i32 = torch.tensor([0, seq], dtype=torch.int32, device=hidden_states.device)
+            positions = torch.arange(seq, device=hidden_states.device)
+            max_seqlen = seq
+            self._qsa_cu_seqlens = None
+
+        rotary_pos_emb = kwargs.get("rotary_pos_emb")
+        if rotary_pos_emb is None:
+            raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
+
+        with torch.no_grad():
+            psel_u32, cu_kb = fast_qsa_indexer_bitmask(
+                self.indexer,
+                indexer_states[:, 0],
+                positions,
+                rotary_pos_emb,
+                cu_i32,
+                max_seqlen,
+                block_size=self.compress_ratio,
+            )
+            self._qsa_selection = True
+            self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
+            self._spindle_capture_meta = (not torch.is_grad_enabled()) and self.training
+            if not torch.is_grad_enabled():
+                self._spindle_qsa_fa4_meta = None
+        try:
+            return qsa_attn_mod.SelfAttention.forward(self, hidden_states, *args, **kwargs)
+        finally:
+            self._spindle_qsa_fa4 = None
+            self._spindle_capture_meta = False
+            self._qsa_selection = None
+            self._qsa_cu_seqlens = None
+            self._qsa_block_form = None
+
+    def fast_qsa_core_forward(self, query, key, value, attention_mask=None, **kwargs):
+        owner = self._owner
+        fa4_meta = getattr(owner, "_spindle_qsa_fa4", None)
+        if query.dim() == 3 and fa4_meta is not None:
+            if self.kv_fp4_quant:
+                key = qsa_attn_mod.fake_quant_compressed_kv(key)
+                value = qsa_attn_mod.fake_quant_compressed_kv(value)
+            psel_u32, cu_i32, cu_kb, max_seqlen = fa4_meta
+            if not torch.is_grad_enabled():
+                o_bf16, lse = qsa_fa4_2cta_fwd(
+                    query, key, value, cu_i32, max_seqlen, psel_u32, self.softmax_scale
+                )
+                if getattr(owner, "_spindle_capture_meta", False):
+                    owner._spindle_capture_meta = False
+                    owner._spindle_qsa_fa4_meta = (query.shape[0], psel_u32, cu_i32, cu_kb, max_seqlen)
+                    self._spindle_qsa_fa4_fwd = (query.shape[0], o_bf16, lse)
+                return o_bf16.reshape(query.shape[0], -1)
+            cached_fwd = getattr(self, "_spindle_qsa_fa4_fwd", None)
+            if cached_fwd is not None and cached_fwd[0] == query.shape[0]:
+                self._spindle_qsa_fa4_fwd = None
+                _, o_bf16, lse = cached_fwd
+                out = qsa_fa4_2cta_attention(
+                    query, key, value, cu_i32, max_seqlen, psel_u32, cu_kb, self.softmax_scale,
+                    cached_o=o_bf16, cached_lse=lse,
+                )
+                return out.reshape(query.shape[0], -1)
+            self._spindle_qsa_fa4_fwd = None
+            out = qsa_fa4_2cta_attention(
+                query, key, value, cu_i32, max_seqlen, psel_u32, cu_kb, self.softmax_scale
+            )
+            return out.reshape(query.shape[0], -1)
+        return orig_core_forward(self, query, key, value, attention_mask=attention_mask, **kwargs)
+
+    qsa_attn_mod.Qwen38NextAttention.forward = fast_qsa_attn_forward
+    qsa_attn_mod.Qwen38NextQSACoreAttention.forward = fast_qsa_core_forward
+    qsa_attn_mod._spindle_qsa_fa4_patched = True
+
+
 # ---------------------------------------------------------------------------
 # Entry Points
 # ---------------------------------------------------------------------------
@@ -927,8 +1061,12 @@ def install_gen6_pre_init(gen: str) -> None:
 
     _patch_fused_bf16_hc()
     _patch_ple_conv_bwd()
-    _patch_qsa_cache_1bit()
-    print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
+    if gen == "gen7_cutedsl_fast_qsa":
+        _patch_qsa_fa4_2cta()
+        print(f"[spindle-cutedsl] Installed Gen 7 Mega-Fused + SM100 2-CTA QSA patches (gen={gen})", flush=True)
+    else:
+        _patch_qsa_cache_1bit()
+        print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
 
 
 def _install_epoch_invalidation_hooks() -> None:
