@@ -56,6 +56,8 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         tinker_lora_groups=["attn"],
         sglang_router_ip="router",
         sglang_router_port=30000,
+        starts_inference_engines=True,
+        rollout_external_url=None,
         actor_num_nodes=1,
         actor_num_gpus_per_node=2,
         raw_megatron=SimpleNamespace(

@@ -2007,3 +2007,29 @@ async def test_sampler_root_separates_sampler_weights_from_checkpoint_root(tmp_p
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+async def test_snapshot_save_publishes_outside_trainer_lock_and_delete_withdraws_physical_path(service, monkeypatch):
+    model_id = await created_model(service)
+    lock_held_during_publish = []
+    orig_publish = service.backend.publish_snapshot
+
+    async def spy_publish(path):
+        lock_held_during_publish.append(service._trainer_lock.locked())
+        return await orig_publish(path)
+
+    monkeypatch.setattr(service.backend, "publish_snapshot", spy_publish)
+    save = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "sampler_path": "v1", "kind": "snapshot", "ttl_seconds": None},
+    )
+    settled = await await_settled(service, "tenant", save)
+    assert settled.state == DONE, settled.error
+    assert lock_held_during_publish == [False]
+    link = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "v1"))
+    physical = str(link.parent / os.readlink(link))
+    assert service.backend.named("publish_snapshot") == [{"path": physical}]
+
+    await service.delete_checkpoint("tenant", model_id, "sampler_weights/v1")
+    assert service.backend.named("withdraw_adapter") == [{"lora_name": None, "path": physical}]
