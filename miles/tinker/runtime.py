@@ -297,13 +297,20 @@ class MilesBackend:
     async def engine_keys(self) -> frozenset[str]:
         return frozenset(await self.inference_controller.get_engine_keys(self.model_name))
 
-    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
-        """Load the adapter on every engine, over the one already under that name."""
-        errors = await self.inference_controller.upsert_lora_adapter(self.model_name, lora_name, lora_path)
+    async def publish_adapter(self, lora_name: str, lora_path: str, weight_version: str | None = None) -> dict:
+        """Update the adapter on every engine, over the one already under that name."""
+        errors = await self.inference_controller.update_lora_adapter(
+            self.model_name, lora_name, lora_path, weight_version=weight_version or "0"
+        )
         failed = {engine: error for engine, error in errors.items() if error is not None}
         if failed:
             return {"error": f"engines could not load {lora_name!r}: {failed}"}
         return {"engine_keys": frozenset(errors)}
+
+    async def withdraw_adapter(self, *, lora_name: str | None = None, path: str | None = None) -> None:
+        """Best-effort unload of a retired inflight adapter from the engines."""
+        if lora_name is not None:
+            await self.inference_controller.unload_lora_adapter(self.model_name, lora_name)
 
     async def sample(
         self, payload: dict, lora_name: str | None, lora_path: str | None = None, kv_namespace: str | None = None
@@ -312,13 +319,21 @@ class MilesBackend:
         if kv_namespace is not None:
             # prefixes cached under this key are reused only by requests that carry it
             request["extra_key"] = kv_namespace
+        num_samples = payload["num_samples"]
+        headers = self._sample_headers(lora_name)
+        post_kwargs = {"headers": headers} if headers else {}
         try:
-            responses = await asyncio.gather(
-                *[
-                    post(f"{self.router_url}/generate", _with_sample_seed(request, index))
-                    for index in range(payload["num_samples"])
-                ]
-            )
+            if num_samples > 1 and payload["sampling_params"]["seed"] is None:
+                batched = {**request, "sampling_params": {**request["sampling_params"], "n": num_samples}}
+                raw = await post(f"{self.router_url}/generate", batched, **post_kwargs)
+                responses = raw if isinstance(raw, list) else [raw]
+            else:
+                responses = await asyncio.gather(
+                    *[
+                        post(f"{self.router_url}/generate", _with_sample_seed(request, index), **post_kwargs)
+                        for index in range(num_samples)
+                    ]
+                )
         except httpx.HTTPStatusError as error:
             if 400 <= error.response.status_code < 500 and error.response.status_code not in (408, 429):
                 raise UserInputError(error.response.text) from error
@@ -335,6 +350,10 @@ class MilesBackend:
         if payload["topk_prompt_logprobs"]:
             result["topk_prompt_logprobs"] = _topk_prompt_logprobs(responses[0], payload["topk_prompt_logprobs"])
         return result
+
+    def _sample_headers(self, lora_name: str | None) -> dict[str, str] | None:
+        # Soft adapter affinity: keeps a tenant sticky to warm engines across updates and separates shared system prompts.
+        return {"X-SMG-Routing-Key": lora_name} if lora_name is not None else None
 
     def _generate_request(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
         # every SDK SamplingParams field, which core has already validated
@@ -400,13 +419,21 @@ def _topk_prompt_logprobs(response: dict, k: int) -> dict:
 
 
 def _to_sequence(response: dict) -> dict:
-    output_token_logprobs = response["meta_info"]["output_token_logprobs"]
-    finish = response["meta_info"]["finish_reason"]["type"]
+    meta = response["meta_info"]
+    output_token_logprobs = meta["output_token_logprobs"]
+    finish = meta["finish_reason"]["type"]
     if finish == "abort":
         # a truncated sequence must fail the request, not pass as a completed sample
         return {"error": "the engine aborted this sample; resubmit the request"}
-    return {
+    sequence = {
         "tokens": [entry[1] for entry in output_token_logprobs],
         "logprobs": [entry[0] for entry in output_token_logprobs],
         "stop_reason": "length" if finish == "length" else "stop",
     }
+    if (weight_version := meta.get("weight_version")) is not None:
+        sequence["weight_version"] = weight_version
+    if (weight_versions := meta.get("weight_versions")) is not None:
+        sequence["weight_versions"] = weight_versions
+    if (prefill_weight_versions := meta.get("prefill_weight_versions")) is not None:
+        sequence["prefill_weight_versions"] = prefill_weight_versions
+    return sequence
