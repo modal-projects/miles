@@ -757,6 +757,22 @@ def test_a_vl_wrapper_has_its_language_models_fingerprint():
     )
 
 
+def test_a_pruned_remote_code_kimi_linear_config_falls_back_cleanly():
+    """Pruned Kimi-K3 checkpoints keep unpruned 93-layer linear_attn_config indices under num_hidden_layers=4."""
+    pruned = {
+        "model_type": "kimi_k3",
+        "text_config": {
+            "model_type": "kimi_linear",
+            "hidden_size": 7168,
+            "num_hidden_layers": 4,
+            "num_experts": 64,
+            "linear_attn_config": {"kda_layers": [1, 2, 3, 5], "full_attn_layers": [4, 8]},
+        },
+    }
+    fp = base_model_fingerprint(pruned)
+    assert isinstance(fp, str) and len(fp) == 16
+
+
 def test_a_source_s_alpha_is_read_from_the_kind_it_classifies_as(tmp_path):
     """A legacy Tinker checkpoint holding a stray run_config.yaml is legacy Tinker, so its alpha is META.json's."""
     (tmp_path / ".metadata").write_bytes(b"")

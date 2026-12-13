@@ -1,18 +1,21 @@
 """HTTP integration for the GPU-delta control plane."""
 
+import logging
 from collections.abc import Callable
 from http import HTTPStatus
 from typing import Annotated
 
 from fastapi import Body, FastAPI
 from fastapi.responses import ORJSONResponse
-
 from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
+
 from miles.backends.sglang_utils.gpu_delta.io import (
     ClearGpuDeltaStateReqInput,
     GetGpuDeltaInfoReqInput,
     UpdateWeightsFromGpuDeltaReqInput,
 )
+
+logger = logging.getLogger(__name__)
 
 _GPU_DELTA_AUTH_LEVELS = (
     ("/update_weights_from_gpu_delta", AuthLevel.ADMIN_FORCE),
@@ -28,6 +31,8 @@ def register_gpu_delta_routes(app: FastAPI, get_global_state: Callable):
 
     async def dispatch(obj):
         content = await get_global_state().tokenizer_manager.gpu_delta.request(obj)
+        if not content["success"]:
+            logger.warning("gpu_delta %s rejected: %s", type(obj).__name__, content)
         return ORJSONResponse(
             content,
             status_code=HTTPStatus.OK if content["success"] else HTTPStatus.CONFLICT,
