@@ -1134,6 +1134,7 @@ def install_gen6_pre_init(gen: str) -> None:
 
     _patch_fused_bf16_hc()
     _patch_ple_conv_bwd()
+    _patch_fgao_tensor_release()
     if gen in (
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
@@ -1167,30 +1168,53 @@ def install_gen6_pre_init(gen: str) -> None:
 
 
 def _patch_fgao_tensor_release() -> None:
-    """Release FineGrainedActivationOffloadingInterface.tensor on context exit.
+    """Release FineGrainedActivationOffloadingInterface.tensor on context exit and avoid
+    spurious expandable_segments cache flushes in finalize_model_grads_with_empty_cache.
 
-    Megatron-LM's TransformerLayer stores `self.mlp_norm_manager = self.off_interface(...)`,
-    which otherwise retains the previous step's hidden_states and full autograd graph
-    across iterations even when offloading is disabled.
+    1. Megatron-LM's TransformerLayer stores `self.mlp_norm_manager = self.off_interface(...)`,
+       which otherwise retains the previous step's hidden_states and full autograd graph
+       across iterations even when offloading is disabled.
+    2. Flushing the caching allocator whenever raw `free / total < 0.1` (~27 GiB on B300)
+       causes multi-second `cuMemUnmap`/`cuMemMap` thrashing on every step above ~230 GiB
+       reserved even when 150+ GiB is free in PyTorch's cache; only flush below 2 GiB raw free.
     """
     try:
         from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
             FineGrainedActivationOffloadingInterface,
         )
+
+        if not getattr(FineGrainedActivationOffloadingInterface, "_spindle_exit_patched", False):
+            orig_exit = FineGrainedActivationOffloadingInterface.__exit__
+
+            def _exit_release(self: Any, *args: Any) -> Any:
+                try:
+                    return orig_exit(self, *args)
+                finally:
+                    self.tensor = None
+
+            FineGrainedActivationOffloadingInterface.__exit__ = _exit_release
+            FineGrainedActivationOffloadingInterface._spindle_exit_patched = True
     except ImportError:
-        return
-    if getattr(FineGrainedActivationOffloadingInterface, "_spindle_exit_patched", False):
-        return
-    orig_exit = FineGrainedActivationOffloadingInterface.__exit__
+        pass
 
-    def _exit_release(self: Any, *args: Any) -> Any:
-        try:
-            return orig_exit(self, *args)
-        finally:
-            self.tensor = None
+    try:
+        import miles.backends.megatron_utils.model as meg_model_mod
 
-    FineGrainedActivationOffloadingInterface.__exit__ = _exit_release
-    FineGrainedActivationOffloadingInterface._spindle_exit_patched = True
+        if not getattr(meg_model_mod, "_spindle_finalize_cache_patched", False):
+            def _smart_finalize(*args: Any, finalize: Any = meg_model_mod.finalize_model_grads, **kwargs: Any) -> Any:
+                device = torch.cuda.current_device()
+                free, _total = torch.cuda.mem_get_info(device)
+                if free < 2 * (1024**3):
+                    meg_model_mod.clear_memory()
+                from miles.backends.megatron_utils.lora.utils import reduce_marked_lora_grads
+
+                reduce_marked_lora_grads(args[0])
+                return finalize(*args, **kwargs)
+
+            meg_model_mod.finalize_model_grads_with_empty_cache = _smart_finalize
+            meg_model_mod._spindle_finalize_cache_patched = True
+    except ImportError:
+        pass
 
 
 def _install_epoch_invalidation_hooks() -> None:
