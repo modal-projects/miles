@@ -160,13 +160,14 @@ class CuteFusedBaseLoRAFC1SwiGLU:
         sBL_l = sm100_utils.make_smem_layout_b(mma128, self.tiler_lora, bf, 2)
 
         m_dyn = cute.size(x, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         x3 = cute.make_tensor(
             x.iterator,
-            cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn * self.K_base)),
+            cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn64 * self.K_base)),
         )
         z3 = cute.make_tensor(
             z1.iterator,
-            cute.make_layout((m_dyn, 2 * self.R, 1), stride=(2 * self.R, 1, m_dyn * 2 * self.R)),
+            cute.make_layout((m_dyn, 2 * self.R, 1), stride=(2 * self.R, 1, m_dyn64 * (2 * self.R))),
         )
 
         op_a = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), mma256.thr_id)
@@ -837,13 +838,14 @@ class CuteFusedBaseLoRAGemm:
         sWL_l = sm100_utils.make_smem_layout_b(mma_lora, self.tiler_lora, bf, 1)
 
         m_dyn = cute.size(x, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         x3 = cute.make_tensor(
             x.iterator,
-            cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn * self.K_base)),
+            cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn64 * self.K_base)),
         )
         z3 = cute.make_tensor(
             z.iterator,
-            cute.make_layout((m_dyn, self.K_lora, 1), stride=(self.K_lora, 1, m_dyn * self.K_lora)),
+            cute.make_layout((m_dyn, self.K_lora, 1), stride=(self.K_lora, 1, m_dyn64 * self.K_lora)),
         )
 
         if cutlass.const_expr(self.w_base_major == "K"):

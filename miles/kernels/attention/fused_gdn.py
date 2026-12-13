@@ -325,6 +325,47 @@ def _get_packed_gdn_ba_proj(w_b: Tensor, w_a: Tensor) -> Tensor:
     return packed
 
 
+_CONV1D_MAX_ELEMS = 2**31 - 1
+
+
+def _safe_short_conv1d(
+    conv1d: Any,
+    mixed_qkv: Tensor,
+    cu_seqlens: Tensor | None,
+) -> Tensor:
+    """Channel-chunk `ShortConvolution` whenever `numel() > INT32_MAX` (e.g. 256k context)."""
+    if mixed_qkv.numel() <= _CONV1D_MAX_ELEMS:
+        out, _ = conv1d(x=mixed_qkv, cu_seqlens=cu_seqlens, cp_context=None)
+        return out
+    from fla.modules.conv.causal_conv1d import causal_conv1d
+    from miles_plugins.models.linear_attn import _ContiguousGrad
+
+    tokens = mixed_qkv.shape[0] * mixed_qkv.shape[1]
+    max_chunk_elems = min(2**30, _CONV1D_MAX_ELEMS)
+    width = max(128, (max_chunk_elems // max(tokens, 1) // 128) * 128)
+    conv_w = conv1d.weight[:, 0]
+    bias = getattr(conv1d, "bias", None)
+    chunks = []
+    for offset, (chunk, cw) in enumerate(
+        zip(mixed_qkv.split(width, dim=-1), conv_w.split(width), strict=True)
+    ):
+        cb = bias[offset * width : offset * width + chunk.shape[-1]] if bias is not None else None
+        chunks.append(
+            _ContiguousGrad.apply(
+                causal_conv1d(
+                    x=chunk.contiguous(),
+                    weight=cw,
+                    bias=cb,
+                    activation="silu",
+                    backend=conv1d.backend,
+                    cu_seqlens=cu_seqlens,
+                    cp_context=None,
+                )[0]
+            )
+        )
+    return torch.cat(chunks, dim=-1)
+
+
 def patch_fused_gdn() -> bool:
     """Patch `ReplicatedGatedDeltaNet.forward` with fused split/repeat/gate and packed b/a proj."""
     if not _HAS_TRITON:
@@ -372,7 +413,7 @@ def patch_fused_gdn() -> bool:
             b = self.in_proj_b(hidden_states)
             a = self.in_proj_a(hidden_states)
 
-        mixed_qkv, _ = self.conv1d(x=mixed_qkv, cu_seqlens=cu_seqlens, cp_context=None)
+        mixed_qkv = _safe_short_conv1d(self.conv1d, mixed_qkv, cu_seqlens)
         query, key, value = _FusedGDNSplitRepeat.apply(
             mixed_qkv, self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim
         )

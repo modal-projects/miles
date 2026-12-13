@@ -415,6 +415,176 @@ if _HAS_TRITON:
             if tw < MAX_W:
                 tl.atomic_or(row_ptr + tw, (1 << (tail_blk & 31)).to(tl.int32))
 
+    @triton.jit
+    def _expand_blocks_to_padded_tokens_kernel(
+        BLK_IDX,
+        BLK_BASE,
+        TOK_BASE,
+        POS,
+        OUT_TOK,
+        stride_bi_t,
+        stride_out_t,
+        K_BLKS,
+        K_PAD,
+        BLK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Expand [T, K_BLKS] compressed block ids + current partial tail into [T, K_PAD] token ids."""
+        t = tl.program_id(0).to(tl.int64)
+        bb = tl.load(BLK_BASE + t)
+        tb = tl.load(TOK_BASE + t)
+        pos = tl.load(POS + t)
+        max_tok = tb + pos
+        out_row = OUT_TOK + t * stride_out_t
+        r_blk = tl.arange(0, BLK)
+        for start in range(0, K_BLKS, BLOCK_K):
+            offs = start + tl.arange(0, BLOCK_K)
+            m = offs < K_BLKS
+            g_blk = tl.load(BLK_IDX + t * stride_bi_t + offs, mask=m, other=-1)
+            valid = m & (g_blk >= 0)
+            toks = tb + (g_blk - bb)[:, None] * BLK + r_blk[None, :]
+            tok_ok = valid[:, None] & (toks >= tb) & (toks <= max_tok)
+            dst_cols = offs[:, None] * BLK + r_blk[None, :]
+            tl.store(out_row + dst_cols, tl.where(tok_ok, toks, -1).to(tl.int32), mask=m[:, None])
+        # Append current partial block tokens at [K_BLKS * BLK .. K_BLKS * BLK + BLK)
+        tail_pos = ((pos + 1) // BLK) * BLK + r_blk
+        tail_tok = tb + tail_pos
+        tail_ok = tail_pos <= pos
+        base_tail = K_BLKS * BLK
+        tl.store(out_row + base_tail + r_blk, tl.where(tail_ok, tail_tok, -1).to(tl.int32))
+        # Pad remaining slots up to K_PAD with -1
+        pad_start = base_tail + BLK
+        p_offs = pad_start + tl.arange(0, 128)
+        pm = p_offs < K_PAD
+        tl.store(out_row + p_offs, tl.full((128,), -1, dtype=tl.int32), mask=pm)
+
+
+def fast_qsa_indexer_gather_indices(
+    indexer: Any,
+    hidden_states_2d: Tensor,
+    positions: Tensor,
+    rotary_pos_emb: Tensor,
+    cu_seqlens: Tensor,
+    block_size: int = 4,
+    chunk_size: int = 4096,
+) -> Tensor:
+    """Chunked Triton indexer -> padded token gather indices ``[1, T, K_pad]`` int32 for FA4 Sparse MLA.
+
+    Used for long contexts (``max_seqlen > 81920``, e.g. 128k/256k) where ``O(T * topk)``
+    FA4 Sparse MLA beats ``O(T^2)`` dense-tile bit-packed QSA by 2.4x+ and avoids multi-GB bitmasks.
+    """
+    import math
+
+    from miles.kernels.attention.dsa.topk import SCORE_ROW_ALIGN, canonical_dsa_topk
+    from miles.kernels.attention.dsa.triton.indexer_fwd import indexer_fwd
+    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout
+
+    cu_i32 = cu_seqlens.to(torch.int32).contiguous()
+    device = hidden_states_2d.device
+    layout = PackedBlockLayout(cu_i32, positions, block_size) if cu_i32.numel() > 2 else None
+    q, block_k = indexer.project_qk(hidden_states_2d, positions, rotary_pos_emb, layout=layout)
+    q_c = q.contiguous()
+    bk_c = block_k.contiguous()
+    T, heads, dim = q_c.shape
+    nb = bk_c.shape[0]
+    k = min(indexer.block_topk, nb)
+
+    if layout is None:
+        blk_base = torch.zeros(T, dtype=torch.int32, device=device)
+        tok_base = torch.zeros(T, dtype=torch.int32, device=device)
+    else:
+        blk_base = layout.token_block_start.to(torch.int32).contiguous()
+        tok_base = layout.token_start.to(torch.int32).contiguous()
+    pos_i32 = positions.to(torch.int32).contiguous()
+    ks_all = blk_base
+    ke_all = (blk_base + (pos_i32 + 1) // block_size).to(torch.int32).contiguous()
+
+    nb_pad = ((nb + SCORE_ROW_ALIGN - 1) // SCORE_ROW_ALIGN) * SCORE_ROW_ALIGN
+    slab = min(chunk_size, T)
+    block_idx = torch.empty((T, k), dtype=torch.int32, device=device)
+    w_buf = torch.full((slab, heads), 1.0 / math.sqrt(dim), dtype=torch.float32, device=device)
+    logits_buf = torch.empty((slab, nb_pad), dtype=torch.float32, device=device)
+    block_rows = max(128, heads)
+    for start in range(0, T, slab):
+        end = min(start + slab, T)
+        m = end - start
+        ks = ks_all[start:end].contiguous()
+        ke = ke_all[start:end].contiguous()
+        l_sl = logits_buf[:m]
+        indexer_fwd(
+            q_c[start:end].contiguous(),
+            bk_c,
+            w_buf[:m],
+            ks,
+            ke,
+            l_sl[:, :nb],
+            clean_logits=False,
+            block_rows=block_rows,
+            block_n=128,
+            num_warps=4,
+            num_stages=2,
+        )
+        block_idx[start:end] = canonical_dsa_topk(l_sl, k, ks, ke)
+    del logits_buf, w_buf, q_c, bk_c
+
+    raw_k = k * block_size + block_size
+    k_pad = ((raw_k + 127) // 128) * 128
+    out_tok = torch.empty((1, T, k_pad), dtype=torch.int32, device=device)
+    _expand_blocks_to_padded_tokens_kernel[(T,)](
+        block_idx,
+        blk_base,
+        tok_base,
+        pos_i32,
+        out_tok[0],
+        block_idx.stride(0),
+        out_tok.stride(1),
+        k,
+        k_pad,
+        BLK=block_size,
+        BLOCK_K=128,
+        num_warps=4,
+    )
+    return out_tok
+
+
+def qsa_fa4_sparse_mla_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    idx_pad: Tensor,
+    softmax_scale: float,
+) -> Tensor:
+    """Exact ``O(T * topk)`` QSA via SM100 FA4 ``gather_kv_indices`` with ``[K | V]`` 512-dim embedding.
+
+    Supports any ``Hkv >= 1`` (``Hkv=2`` for TP=1, ``Hkv=1`` for TP=2) with ``D=256``.
+    Runs one KV group at a time to cap peak workspace at ~26 GiB even at 256k context.
+    """
+    from flash_attn.cute import interface as fa4
+
+    T, Hq, D = q.shape
+    Hkv = k.shape[1]
+    G = Hq // Hkv
+    det = torch.are_deterministic_algorithms_enabled()
+    outs: list[Tensor] = []
+    for g in range(Hkv):
+        q_g = q[:, g * G : (g + 1) * G, :]
+        k_g = k[:, g : g + 1, :]
+        v_g = v[:, g : g + 1, :]
+        qv_g = torch.cat([q_g, torch.zeros_like(q_g)], dim=-1).unsqueeze(0).contiguous()
+        kv_g = torch.cat([k_g, v_g], dim=-1).unsqueeze(0).contiguous()
+        o_512, _ = fa4.flash_attn_func(
+            None,
+            None,
+            kv_g,
+            qv=qv_g,
+            gather_kv_indices=idx_pad,
+            softmax_scale=softmax_scale,
+            deterministic=det,
+            gather_bwd_recompute_p=True,
+        )
+        outs.append(o_512[0, :, :, D : 2 * D])
+    return outs[0].contiguous() if Hkv == 1 else torch.cat(outs, dim=1).contiguous()
+
 
 def fast_qsa_indexer_bitmask(
     indexer: Any,

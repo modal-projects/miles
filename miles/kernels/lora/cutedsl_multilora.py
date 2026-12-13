@@ -552,10 +552,11 @@ class CuteTileGroupedShrink:
 
         # Build 3D view of X: (M, K, 1) with stride (x_stride0, 1, ...) shifted by x_col_offset.
         m_dyn = cute.size(x, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         x_ptr = x.iterator + self.x_col_offset
         x3 = cute.make_tensor(
             x_ptr,
-            cute.make_layout((m_dyn, self.K, 1), stride=(self.x_stride0, 1, m_dyn * self.x_stride0)),
+            cute.make_layout((m_dyn, self.K, 1), stride=(self.x_stride0, 1, m_dyn64 * self.x_stride0)),
         )
 
         # Build 3D view of W matching (N_all, K, 1):
@@ -946,10 +947,11 @@ class CuteTileGroupedExpandAdd:
         sB_l = sm100_utils.make_smem_layout_b(mma, self.tiler, bf, S)
 
         m_dyn = cute.size(z, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         z_stride = 2 * self.K if self.split_gate_up else self.K
         z3 = cute.make_tensor(
             z.iterator,
-            cute.make_layout((m_dyn, z_stride, 1), stride=(z_stride, 1, m_dyn * z_stride)),
+            cute.make_layout((m_dyn, z_stride, 1), stride=(z_stride, 1, m_dyn64 * z_stride)),
         )
 
         if cutlass.const_expr(self.w_major == "K"):
@@ -1498,13 +1500,14 @@ class CuteTileGroupedWgrad:
         # MN-major 3D views of row-major X[M, Mw] and Y[M, Nw]:
         # logical (Mw, M, 1) with stride (1, x_stride0, ...) -> ZERO copy!
         m_dyn = cute.size(x, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         x3 = cute.make_tensor(
             x.iterator + self.x_col_offset,
-            cute.make_layout((self.Mw, m_dyn, 1), stride=(1, self.x_stride0, m_dyn * self.x_stride0)),
+            cute.make_layout((self.Mw, m_dyn, 1), stride=(1, self.x_stride0, m_dyn64 * self.x_stride0)),
         )
         y3 = cute.make_tensor(
             y.iterator + self.y_col_offset,
-            cute.make_layout((self.Nw, m_dyn, 1), stride=(1, self.y_stride0, m_dyn * self.y_stride0)),
+            cute.make_layout((self.Nw, m_dyn, 1), stride=(1, self.y_stride0, m_dyn64 * self.y_stride0)),
         )
 
         op_a = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), mma.thr_id)

@@ -44,23 +44,28 @@ _POOLS_1W: dict[tuple[str, int, int], _Symm1WavePool] = {}
 
 
 def _resolve_symm_group(group: dist.ProcessGroup) -> tuple[dist.ProcessGroup, str]:
-    """Return a ProcessGroup with a valid `group_name` for `torch.distributed._symmetric_memory`."""
+    """Return `(raw_group, group_name)` valid for `torch.distributed._symmetric_memory`."""
+    raw = getattr(group, "group", group)
     try:
-        name = group.group_name
+        name = raw.group_name
         if name:
-            return group, name
+            return raw, name
     except RuntimeError:
         pass
-    if dist.is_initialized() and dist.get_world_size(group) == dist.get_world_size():
+    if dist.is_initialized() and dist.get_world_size(raw) == dist.get_world_size():
         world = dist.group.WORLD
         assert world is not None
         return world, world.group_name
-    ranks = tuple(dist.get_process_group_ranks(group))
-    named = _NAMED_SYMM_GROUPS.get(ranks)
-    if named is None:
-        named = dist.new_group(ranks=list(ranks), backend="nccl")
-        _NAMED_SYMM_GROUPS[ranks] = named
-    return named, named.group_name
+    import torch.distributed.distributed_c10d as c10d
+
+    ranks = tuple(sorted(dist.get_process_group_ranks(raw)))
+    name = f"spindle_symm_{'_'.join(map(str, ranks))}"
+    try:
+        c10d._resolve_process_group(name)
+    except (KeyError, ValueError, RuntimeError):
+        c10d._register_process_group(name, raw)
+    symm_mem.enable_symm_mem_for_group(name)
+    return raw, name
 
 
 if _HAS_TRITON:
@@ -152,7 +157,8 @@ if _HAS_TRITON:
         dr = tl.program_id(0).to(tl.int64)
         pid = tl.program_id(1).to(tl.int64)
         n_send = tl.load(SendCnt + dr).to(tl.int64)
-        dst_base = tl.load(PtrsDedup + dr) + (MY_RANK * CAP_T * H_U64) * 8
+        rank_byte_off = tl.full((), MY_RANK, tl.int64) * CAP_T * H_U64 * 8
+        dst_base = tl.load(PtrsDedup + dr) + rank_byte_off
         src_base = LocalX.to(tl.int64)
         col = tl.arange(0, H_U64)
         step = CTAS_PER_PEER * R_TILE
@@ -351,9 +357,11 @@ if _HAS_TRITON:
 class _Symm1WavePool:
     """Shared SymmMem workspace across MoE layers with strict alternating double-gate barriers."""
 
-    def __init__(self, group: dist.ProcessGroup, H: int, topk: int, device: torch.device) -> None:
+    def __init__(
+        self, group: dist.ProcessGroup, group_name: str, H: int, topk: int, device: torch.device
+    ) -> None:
         self.group = group
-        self.group_name = group.group_name
+        self.group_name = group_name
         self.world_size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self.H = H
@@ -417,6 +425,7 @@ class _Symm1WavePool:
         self.sym_dedup = self.hdl_dedup = self.sym_slots = self.hdl_slots = None
         self.sym_ids = self.hdl_ids = self.sym_probs = self.hdl_probs = None
         self.sym_dprobs = self.hdl_dprobs = None
+        torch.cuda.empty_cache()
 
         self.sym_dedup = symm_mem.empty(
             (self.world_size * cap_T, self.H), dtype=torch.bfloat16, device=self.device
@@ -469,7 +478,7 @@ def get_1wave_pool(group: dist.ProcessGroup, H: int, topk: int, device: torch.de
     key = (name, H, topk)
     pool = _POOLS_1W.get(key)
     if pool is None:
-        pool = _Symm1WavePool(symm_group, H, topk, device)
+        pool = _Symm1WavePool(symm_group, name, H, topk, device)
         _POOLS_1W[key] = pool
     return pool
 
@@ -672,12 +681,6 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
             act, h_pre = cute_fused_base_lora_fc1_swiglu(
                 px, w1_base, z1, b1_cat, tab, probs=sp, save_h=save_for_bwd
             )
-            z2 = cute_tile_shrink(
-                act, a2_cat.reshape(S * E_local * R, inter), tab, n=R, k=inter, scales=scales
-            )
-            cute_fused_base_lora_gemm_scatter(
-                act, w2_base, z2, b2_cat, pool.ptrs_slots, sr, ss, tab, n_out=H
-            )
             if save_for_bwd and save_compact_px:
                 slices = [
                     pool.sym_dedup[r_i * cap_T : r_i * cap_T + rc]
@@ -688,6 +691,14 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
                 del px
             else:
                 px_saved = px if save_for_bwd else None
+                if not save_for_bwd:
+                    del px
+            z2 = cute_tile_shrink(
+                act, a2_cat.reshape(S * E_local * R, inter), tab, n=R, k=inter, scales=scales
+            )
+            cute_fused_base_lora_gemm_scatter(
+                act, w2_base, z2, b2_cat, pool.ptrs_slots, sr, ss, tab, n_out=H
+            )
         else:
             px_saved = z1 = z2 = act = h_pre = None
 
@@ -719,31 +730,19 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
 
         dy_c = dy_in.to(torch.bfloat16).contiguous()
         if T_local > 0:
-            _dedup_push_nvlink_kernel[(pool.world_size, 32)](
+            ctas_peer = max(16, 128 // pool.world_size)
+            _dedup_push_nvlink_kernel[(pool.world_size, ctas_peer)](
                 dy_c,
                 send_tok,
                 send_cnt,
                 pool.ptrs_dedup,
                 MY_RANK=pool.rank,
                 CAP_T=cap_T,
-                CTAS_PER_PEER=32,
+                CTAS_PER_PEER=ctas_peer,
                 R_TILE=8,
                 H_U64=H // 4,
                 num_warps=8,
             )
-        # Re-expand compact rx_dedup -> px on s_lora concurrently while waiting for dy push.
-        if M_total > 0 and save_compact_px:
-            ev_bwd0 = main_s.record_event()
-            with torch.cuda.stream(pool.s_lora):
-                pool.s_lora.wait_event(ev_bwd0)
-                px = torch.empty((M_total, H), dtype=torch.bfloat16, device=device)
-                px_saved.record_stream(pool.s_lora)
-                crow.record_stream(pool.s_lora)
-                _fast_local_gather_kernel[(triton.cdiv(M_total, 4),)](
-                    px_saved, crow, px, M_total, R_TILE=4, H_U64=H // 4, num_warps=8
-                )
-        else:
-            px = px_saved
         pool.hdl_dedup.barrier()
 
         if M_total > 0:
@@ -771,7 +770,10 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
             dact = cute_fused_base_lora_gemm(
                 dy_exp, w2_base, dz2, a2_cat, tab, n_out=inter, w_base_major="MN", w_lora_major="MN"
             )
+            ctx.act = None
+            del dy_exp, act, z2, dz2
             dh, dprobs = fused_swiglu_bwd(dact, h_pre, probs=sp)
+            del dact, h_pre
             ev_dp = main_s.record_event()
             with torch.cuda.stream(pool.s_aux):
                 pool.s_aux.wait_event(ev_dp)
@@ -801,12 +803,12 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
                 x_col_offset=inter,
             )
             dz1 = torch.cat([dz1_g, dz1_u], dim=1)
+            del dz1_g, dz1_u
             ev_dz1 = main_s.record_event()
             with torch.cuda.stream(pool.s_lora):
                 pool.s_lora.wait_event(ev_dz1)
                 dh.record_stream(pool.s_lora)
                 z1.record_stream(pool.s_lora)
-                px.record_stream(pool.s_lora)
                 dz1.record_stream(pool.s_lora)
                 dB1g = torch._grouped_mm(
                     dh[:, :inter].t(), z1[:, :R], offs=offs_es, out_dtype=torch.bfloat16
@@ -814,9 +816,20 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
                 dB1u = torch._grouped_mm(
                     dh[:, inter:].t(), z1[:, R:], offs=offs_es, out_dtype=torch.bfloat16
                 ).view(E_local, S, inter, R).transpose(0, 1)
+                if save_compact_px:
+                    px = torch.empty((M_total, H), dtype=torch.bfloat16, device=device)
+                    px_saved.record_stream(pool.s_lora)
+                    crow.record_stream(pool.s_lora)
+                    _fast_local_gather_kernel[(triton.cdiv(M_total, 4),)](
+                        px_saved, crow, px, M_total, R_TILE=4, H_U64=H // 4, num_warps=8
+                    )
+                else:
+                    px = px_saved
+                    px.record_stream(pool.s_lora)
                 dA1 = torch._grouped_mm(dz1.t(), px, offs=offs_es, out_dtype=torch.bfloat16).view(
                     E_local, S, 2 * R, H
                 ).transpose(0, 1)
+                del px, px_saved
 
             cute_fused_base_lora_gemm_scatter(
                 dh,
@@ -955,6 +968,11 @@ def install_symm_1wave_megakernel(
         device = x_2d.device
 
         counts = fc1_adapter.token_counts_by_slot
+        if counts is not None and sum(int(c) for c in counts) != x_2d.shape[0]:
+            try:
+                counts = fc1_adapter._local_token_counts(x_2d.shape[0])
+            except Exception:
+                counts = None
         if counts is None or sum(int(c) for c in counts) != x_2d.shape[0]:
             return original_forward(
                 hidden_states,
@@ -1008,14 +1026,15 @@ def install_symm_1wave_megakernel(
             if cached_route is not None:
                 send_tok_pre, send_cnt = cached_route[0], cached_route[1]
                 if T_local > 0:
-                    _dedup_push_nvlink_kernel[(pool.world_size, 32)](
+                    ctas_peer = max(16, 128 // pool.world_size)
+                    _dedup_push_nvlink_kernel[(pool.world_size, ctas_peer)](
                         x_c,
                         send_tok_pre,
                         send_cnt,
                         pool.ptrs_dedup,
                         MY_RANK=pool.rank,
                         CAP_T=cap_T,
-                        CTAS_PER_PEER=32,
+                        CTAS_PER_PEER=ctas_peer,
                         R_TILE=8,
                         H_U64=H // 4,
                         num_warps=8,
@@ -1057,14 +1076,15 @@ def install_symm_1wave_megakernel(
                         NUM_CHUNKS=pool.NUM_CHUNKS,
                         num_warps=4,
                     )
-                    _dedup_push_nvlink_kernel[(pool.world_size, 32)](
+                    ctas_peer = max(16, 128 // pool.world_size)
+                    _dedup_push_nvlink_kernel[(pool.world_size, ctas_peer)](
                         x_c,
                         pool.send_tok,
                         send_cnt,
                         pool.ptrs_dedup,
                         MY_RANK=pool.rank,
                         CAP_T=cap_T,
-                        CTAS_PER_PEER=32,
+                        CTAS_PER_PEER=ctas_peer,
                         R_TILE=8,
                         H_U64=H // 4,
                         num_warps=8,
@@ -1077,7 +1097,8 @@ def install_symm_1wave_megakernel(
         shared_output = mlp.shared_experts_compute(hidden_states)
 
         save_compact_px = save_for_bwd and (
-            getattr(mlp.config, "recompute_method", None) == "block"
+            T_local > 131072
+            or getattr(mlp.config, "recompute_method", None) == "block"
             or getattr(mlp.config, "recompute_granularity", None) != "full"
         )
 

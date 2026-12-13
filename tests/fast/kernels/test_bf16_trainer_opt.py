@@ -332,3 +332,44 @@ def test_fgao_exit_releases_tensor_reference() -> None:
         assert out is y
     assert mgr.tensor is None
 
+
+def test_resolve_symm_group_unwraps_reloadable_wrapper() -> None:
+    from types import SimpleNamespace
+
+    from miles.kernels.lora.symm_1wave_megakernel import _resolve_symm_group
+
+    raw = SimpleNamespace(group_name="ep_pg_0")
+    wrapped = SimpleNamespace(group=raw)
+    resolved, name = _resolve_symm_group(wrapped)  # type: ignore[arg-type]
+    assert resolved is raw
+    assert name == "ep_pg_0"
+
+
+def test_channel_chunked_causal_conv1d_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fla.modules import ShortConvolution
+    from miles.kernels.attention import fused_gdn
+
+    torch.manual_seed(61)
+    T, C, K = 512, 256, 4
+    conv = ShortConvolution(hidden_size=C, kernel_size=K, activation="silu", bias=False).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    x = torch.randn((1, T, C), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    cu = torch.tensor([0, 200, T], dtype=torch.int32, device="cuda")
+    dy = torch.randn((1, T, C), dtype=torch.bfloat16, device="cuda")
+
+    y_ref = fused_gdn._safe_short_conv1d(conv, x, cu)
+    y_ref.backward(dy)
+    dx_ref, dw_ref = x.grad.clone(), conv.weight.grad.clone()
+
+    # Force channel-chunked path (normally triggered when T * C > INT32_MAX at 256k context).
+    monkeypatch.setattr(fused_gdn, "_CONV1D_MAX_ELEMS", T * 128)
+    conv.zero_grad(set_to_none=True)
+    x2 = x.detach().clone().requires_grad_(True)
+    y_chk = fused_gdn._safe_short_conv1d(conv, x2, cu)
+    y_chk.backward(dy)
+
+    assert torch.equal(y_chk, y_ref)
+    assert torch.equal(x2.grad, dx_ref)
+    assert torch.equal(conv.weight.grad, dw_ref)
+

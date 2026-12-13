@@ -950,13 +950,19 @@ def _patch_qsa_cache_1bit() -> None:
 
 
 def _patch_qsa_fa4_2cta() -> None:
-    """Gen 7: SM100 2-CTA hd=256 QSA attention + direct-from-selection bitmask + recompute cache."""
+    """Gen 7+: hybrid SM100 QSA attention.
+
+    - ``max_seqlen <= 81920`` (<= 64k ctx + padding): SM100 2-CTA hd=256 bit-packed QSA + fwd cache.
+    - ``max_seqlen > 81920`` (128k/256k ctx): O(T * topk) SM100 FA4 Sparse MLA via ``gather_kv_indices``.
+    """
     import miles_plugins.models.qwen3_8_next.ops.attention as qsa_attn_mod
     from miles.kernels.attention.qsa.cutedsl_fa4_qsa import (
         fast_qsa_indexer_bitmask,
+        fast_qsa_indexer_gather_indices,
         is_fa4_qsa_supported,
         qsa_fa4_2cta_attention,
         qsa_fa4_2cta_fwd,
+        qsa_fa4_sparse_mla_attention,
     )
 
     if getattr(qsa_attn_mod, "_spindle_qsa_fa4_patched", False):
@@ -976,8 +982,11 @@ def _patch_qsa_fa4_2cta() -> None:
             cached = getattr(self, "_spindle_qsa_fa4_meta", None)
             if cached is not None and cached[0] == seq:
                 self._spindle_qsa_fa4_meta = None
-                _, psel_u32, cu_i32, cu_kb, max_seqlen = cached
-                self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
+                if cached[1] == "sparse_mla":
+                    self._spindle_qsa_fa4 = ("sparse_mla", cached[2])
+                else:
+                    _, psel_u32, cu_i32, cu_kb, max_seqlen = cached
+                    self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
                 self._qsa_selection = True
                 try:
                     return qsa_attn_mod.SelfAttention.forward(self, hidden_states, *args, **kwargs)
@@ -1022,17 +1031,28 @@ def _patch_qsa_fa4_2cta() -> None:
             raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
 
         with torch.no_grad():
-            psel_u32, cu_kb = fast_qsa_indexer_bitmask(
-                self.indexer,
-                indexer_states[:, 0],
-                positions,
-                rotary_pos_emb,
-                cu_i32,
-                max_seqlen,
-                block_size=self.compress_ratio,
-            )
+            if max_seqlen > 81920:
+                idx_pad = fast_qsa_indexer_gather_indices(
+                    self.indexer,
+                    indexer_states[:, 0],
+                    positions,
+                    rotary_pos_emb,
+                    cu_i32,
+                    block_size=self.compress_ratio,
+                )
+                self._spindle_qsa_fa4 = ("sparse_mla", idx_pad)
+            else:
+                psel_u32, cu_kb = fast_qsa_indexer_bitmask(
+                    self.indexer,
+                    indexer_states[:, 0],
+                    positions,
+                    rotary_pos_emb,
+                    cu_i32,
+                    max_seqlen,
+                    block_size=self.compress_ratio,
+                )
+                self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
             self._qsa_selection = True
-            self._spindle_qsa_fa4 = (psel_u32, cu_i32, cu_kb, max_seqlen)
             self._spindle_capture_meta = (not torch.is_grad_enabled()) and self.training
             if not torch.is_grad_enabled():
                 self._spindle_qsa_fa4_meta = None
@@ -1052,6 +1072,13 @@ def _patch_qsa_fa4_2cta() -> None:
             if self.kv_fp4_quant:
                 key = qsa_attn_mod.fake_quant_compressed_kv(key)
                 value = qsa_attn_mod.fake_quant_compressed_kv(value)
+            if fa4_meta[0] == "sparse_mla":
+                idx_pad = fa4_meta[1]
+                if not torch.is_grad_enabled() and getattr(owner, "_spindle_capture_meta", False):
+                    owner._spindle_capture_meta = False
+                    owner._spindle_qsa_fa4_meta = (query.shape[0], "sparse_mla", idx_pad)
+                out = qsa_fa4_sparse_mla_attention(query, key, value, idx_pad, self.softmax_scale)
+                return out.reshape(query.shape[0], -1)
             psel_u32, cu_i32, cu_kb, max_seqlen = fa4_meta
             if not torch.is_grad_enabled():
                 o_bf16, lse = qsa_fa4_2cta_fwd(
@@ -1135,6 +1162,10 @@ def install_gen6_pre_init(gen: str) -> None:
     _patch_fused_bf16_hc()
     _patch_ple_conv_bwd()
     _patch_fgao_tensor_release()
+    if use_symm_1wave:
+        _patch_ckpt_boundary_offload_256k()
+    if os.environ.get("MILES_CUTEDSL_ADAPTIVE_RECOMPUTE", "0") == "1":
+        _patch_adaptive_block_recompute()
     if gen in (
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
@@ -1215,6 +1246,237 @@ def _patch_fgao_tensor_release() -> None:
             meg_model_mod._spindle_finalize_cache_patched = True
     except ImportError:
         pass
+
+
+def _patch_ckpt_boundary_offload_256k(min_bytes: int = 3 * (1024**3)) -> None:
+    """Async pinned-CPU offload for giant (>= 3 GiB) activation-checkpoint inputs (256k context).
+
+    At 256k context with 4-stream mHC, each checkpoint input ``(262272, 1, 8192)`` BF16 is
+    4.002 GiB (160 GiB across 40 layers). Splitting each slab into exact <= 1 GiB power-of-2
+    pinned chunks avoids PyTorch CachingHostAllocator's 2x power-of-2 rounding (8 GiB -> 4.002 GiB)
+    and asynchronously offloads the first 22-24 layers (88-96 GiB GPU HBM relief), prefetching
+    each layer back on a dedicated H2D stream during backward. Zero overhead at <= 128k context.
+    """
+    try:
+        import megatron.core.tensor_parallel.random as mcore_rand
+    except ImportError:
+        return
+    if getattr(mcore_rand, "_spindle_256k_offload_patched", False):
+        return
+
+    orig_checkpoint = mcore_rand.checkpoint
+    _CHUNK_BYTES = 1 << 30
+
+    class _OffloadState:
+        def __init__(self, device: torch.device) -> None:
+            self.device = device
+            self.d2h_stream = torch.cuda.Stream(device=device)
+            self.h2d_stream = torch.cuda.Stream(device=device)
+            self.free_pool: dict[tuple[int, torch.dtype], list[tuple[list[torch.Tensor], torch.cuda.Event]]] = {}
+            self.stack: list[dict[str, Any]] = []
+
+        def _acquire_cpu(self, numel: int, dtype: torch.dtype) -> tuple[list[torch.Tensor], torch.cuda.Event | None]:
+            key = (numel, dtype)
+            bucket = self.free_pool.get(key)
+            if bucket:
+                return bucket.pop()
+            slab_elems_max = _CHUNK_BYTES // torch.empty((), dtype=dtype).element_size()
+            chunks: list[torch.Tensor] = []
+            rem = numel
+            while rem > 0:
+                c = min(rem, slab_elems_max)
+                chunks.append(torch.empty((c,), dtype=dtype, pin_memory=True))
+                rem -= c
+            return chunks, None
+
+        def _release_cpu(self, chunks: list[torch.Tensor], ev_read: torch.cuda.Event) -> None:
+            numel = sum(c.numel() for c in chunks)
+            key = (numel, chunks[0].dtype)
+            self.free_pool.setdefault(key, []).append((chunks, ev_read))
+
+        def _prefetch_top(self) -> None:
+            if not self.stack:
+                return
+            top = self.stack[-1]
+            if top["gpu"] is not None:
+                return
+            with torch.cuda.stream(self.h2d_stream):
+                self.h2d_stream.wait_event(top["ev_d2h"])
+                gpu_t = torch.empty(top["shape"], dtype=top["dtype"], device=self.device)
+                flat = gpu_t.view(-1)
+                off = 0
+                for ch in top["cpu"]:
+                    n = ch.numel()
+                    flat[off : off + n].copy_(ch, non_blocking=True)
+                    off += n
+                ev_h2d = self.h2d_stream.record_event()
+                top["gpu"] = gpu_t
+                top["ev_h2d"] = ev_h2d
+
+    states: dict[int, _OffloadState] = {}
+
+    def _get_state(device: torch.device) -> _OffloadState:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        st = states.get(idx)
+        if st is None:
+            st = _OffloadState(device)
+            states[idx] = st
+        return st
+
+    def _max_offloaded() -> int:
+        try:
+            import torch.distributed as dist
+            from megatron.core import parallel_state as ps
+
+            ep_grp = ps.get_expert_model_parallel_group()
+            if dist.is_initialized() and ep_grp is not None and dist.get_world_size(ep_grp) >= 8:
+                return 25
+        except Exception:
+            pass
+        return 26
+
+    def _pack(t: torch.Tensor) -> Any:
+        if not (t.is_cuda and t.is_contiguous() and t.nbytes >= min_bytes):
+            return t
+        st = _get_state(t.device)
+        if not st.free_pool and not st.stack:
+            torch.cuda.empty_cache()
+        if len(st.stack) >= _max_offloaded():
+            return t
+        main_s = torch.cuda.current_stream(t.device)
+        ev_ready = main_s.record_event()
+        cpu_chunks, ev_prev_read = st._acquire_cpu(t.numel(), t.dtype)
+        with torch.cuda.stream(st.d2h_stream):
+            st.d2h_stream.wait_event(ev_ready)
+            if ev_prev_read is not None:
+                st.d2h_stream.wait_event(ev_prev_read)
+            t.record_stream(st.d2h_stream)
+            flat = t.view(-1)
+            off = 0
+            for ch in cpu_chunks:
+                n = ch.numel()
+                ch.copy_(flat[off : off + n], non_blocking=True)
+                off += n
+            ev_d2h = st.d2h_stream.record_event()
+        handle = {
+            "cpu": cpu_chunks,
+            "ev_d2h": ev_d2h,
+            "shape": tuple(t.shape),
+            "dtype": t.dtype,
+            "device": t.device,
+            "gpu": None,
+            "ev_h2d": None,
+        }
+        st.stack.append(handle)
+        return handle
+
+    def _unpack(obj: Any) -> torch.Tensor:
+        if isinstance(obj, torch.Tensor):
+            return obj
+        st = _get_state(obj["device"])
+        main_s = torch.cuda.current_stream(obj["device"])
+        if st.stack and st.stack[-1] is obj:
+            st.stack.pop()
+        elif obj in st.stack:
+            st.stack.remove(obj)
+
+        gpu_t = obj["gpu"]
+        if gpu_t is not None:
+            ev_h2d = obj["ev_h2d"]
+            main_s.wait_event(ev_h2d)
+            gpu_t.record_stream(main_s)
+            obj["gpu"] = None
+            obj["ev_h2d"] = None
+            st._release_cpu(obj["cpu"], ev_h2d)
+        else:
+            main_s.wait_event(obj["ev_d2h"])
+            gpu_t = torch.empty(obj["shape"], dtype=obj["dtype"], device=obj["device"])
+            flat = gpu_t.view(-1)
+            off = 0
+            for ch in obj["cpu"]:
+                n = ch.numel()
+                flat[off : off + n].copy_(ch, non_blocking=True)
+                off += n
+            ev_read = main_s.record_event()
+            st._release_cpu(obj["cpu"], ev_read)
+        obj["cpu"] = None
+        if st.stack:
+            st._prefetch_top()
+        return gpu_t
+
+    def wrapped_checkpoint(function, distribute_saved_activations, *args):
+        if not torch.is_grad_enabled():
+            return orig_checkpoint(function, distribute_saved_activations, *args)
+        if not args or not isinstance(args[0], torch.Tensor) or args[0].nbytes < min_bytes:
+            return orig_checkpoint(function, distribute_saved_activations, *args)
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            return orig_checkpoint(function, distribute_saved_activations, *args)
+
+    mcore_rand.checkpoint = wrapped_checkpoint
+    try:
+        import megatron.core.tensor_parallel as mcore_tp
+
+        if getattr(mcore_tp, "checkpoint", None) is orig_checkpoint:
+            mcore_tp.checkpoint = wrapped_checkpoint
+    except Exception:
+        pass
+    mcore_rand._spindle_256k_offload_patched = True
+
+
+def _patch_adaptive_block_recompute() -> None:
+    """Dynamically pick safe block-recompute depth per microbatch size T across the EP group."""
+    try:
+        import torch.distributed as dist
+        from megatron.core import parallel_state as ps
+        from megatron.core.transformer.transformer_block import TransformerBlock
+    except ImportError:
+        return
+    if getattr(TransformerBlock, "_spindle_adaptive_recompute_patched", False):
+        return
+
+    orig_ckpt_fwd = TransformerBlock._checkpointed_forward
+
+    def adaptive_ckpt_fwd(self, hidden_states, *args, **kwargs):
+        n_layers = int(self.num_layers_per_pipeline_rank)
+        t_local = int(hidden_states.shape[0])
+        if dist.is_initialized():
+            t_buf = torch.tensor([t_local], dtype=torch.int64, device=hidden_states.device)
+            ep_grp = ps.get_expert_model_parallel_group()
+            if ep_grp is not None and dist.get_world_size(ep_grp) > 1:
+                dist.all_reduce(t_buf, op=dist.ReduceOp.MAX, group=ep_grp)
+            t_max = int(t_buf.item())
+            ep_sz = dist.get_world_size(ep_grp) if ep_grp is not None else 1
+        else:
+            t_max = t_local
+            ep_sz = 1
+
+        if ep_sz >= 8:
+            if t_max <= 34000:
+                n_ckpt = min(10, n_layers)
+            elif t_max <= 68000:
+                n_ckpt = min(26, n_layers)
+            else:
+                n_ckpt = n_layers
+        else:
+            if t_max <= 34000:
+                n_ckpt = min(14, n_layers)
+            elif t_max <= 68000:
+                n_ckpt = min(28, n_layers)
+            else:
+                n_ckpt = n_layers
+
+        prev_method = self.config.recompute_method
+        prev_num = self.config.recompute_num_layers
+        self.config.recompute_method = "block"
+        self.config.recompute_num_layers = n_ckpt
+        try:
+            return orig_ckpt_fwd(self, hidden_states, *args, **kwargs)
+        finally:
+            self.config.recompute_method = prev_method
+            self.config.recompute_num_layers = prev_num
+
+    TransformerBlock._checkpointed_forward = adaptive_ckpt_fwd
+    TransformerBlock._spindle_adaptive_recompute_patched = True
 
 
 def _install_epoch_invalidation_hooks() -> None:

@@ -134,11 +134,12 @@ class CuteFusedBaseLoRAGemmScatter:
         sWL_l = sm100_utils.make_smem_layout_b(mma_lora, self.tiler_lora, bf, 1)
 
         m_dyn = cute.size(x, mode=[0])
+        m_dyn64 = cutlass.Int64(m_dyn)
         x3 = cute.make_tensor(
-            x.iterator, cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn * self.K_base))
+            x.iterator, cute.make_layout((m_dyn, self.K_base, 1), stride=(self.K_base, 1, m_dyn64 * self.K_base))
         )
         z3 = cute.make_tensor(
-            z.iterator, cute.make_layout((m_dyn, self.K_lora, 1), stride=(self.K_lora, 1, m_dyn * self.K_lora))
+            z.iterator, cute.make_layout((m_dyn, self.K_lora, 1), stride=(self.K_lora, 1, m_dyn64 * self.K_lora))
         )
 
         if cutlass.const_expr(self.w_base_major == "K"):
