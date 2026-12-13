@@ -321,6 +321,7 @@ def _install_gen6_megafused_expert_lora(
     *,
     overlap_chunks: int = 2,
     use_deepep: bool = False,
+    use_symm_1wave: bool = False,
 ) -> None:
     """Install single-pass 128x256x64 Mega-Fused Base+LoRA+SwiGLU on routed experts."""
     from megatron.core.transformer.moe.token_dispatcher import (
@@ -469,7 +470,26 @@ def _install_gen6_megafused_expert_lora(
 
     experts.forward = megafused_experts_forward
     mlp._a2a_chunk_prepare = prepare_chunk
-    if using_deepep:
+    using_symm_1wave = False
+    if use_symm_1wave:
+        from miles.kernels.lora.symm_1wave_megakernel import install_symm_1wave_megakernel
+
+        def _get_base() -> _ContiguousBaseExperts:
+            if state.base is None:
+                state.base = _ContiguousBaseExperts(fc1, fc2)
+            return state.base
+
+        using_symm_1wave = install_symm_1wave_megakernel(
+            mlp,
+            fc1_adapter,
+            fc2_adapter,
+            _get_base,
+            state.packed_cache,
+            lambda: _OPT_EPOCH,
+        )
+    if using_symm_1wave:
+        _PATCH_COUNTS["symm_1wave_megakernel"] = _PATCH_COUNTS.get("symm_1wave_megakernel", 0) + 1
+    elif using_deepep:
         _PATCH_COUNTS["deepep"] = _PATCH_COUNTS.get("deepep", 0) + 1
     elif overlap_chunks > 1 and ep_size > 1:
         if _install_chunked_a2a_overlap(mlp, chunks=overlap_chunks):
@@ -1077,18 +1097,24 @@ def install_gen6_pre_init(gen: str) -> None:
     import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
 
     orig_expert_install = expert_slots_mod.install_expert_slot_routing
+    use_symm_1wave = gen == "gen12_cutedsl_bf16_megakernel"
     use_deepep = gen in (
         "gen8_cutedsl_deepep",
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
         "gen11_cutedsl_bf16_chunked_lm",
     )
-    use_chunked_lm = gen == "gen11_cutedsl_bf16_chunked_lm"
-    overlap_chunks = 1 if (gen == "gen6c_cutedsl_megafused_nochunk" or use_deepep) else 2
+    use_chunked_lm = gen in ("gen11_cutedsl_bf16_chunked_lm", "gen12_cutedsl_bf16_megakernel")
+    overlap_chunks = 1 if (gen == "gen6c_cutedsl_megafused_nochunk" or use_deepep or use_symm_1wave) else 2
 
     def patched_expert_install(mlp: nn.Module, adapters: list[Any]) -> None:
         _install_gen6_megafused_expert_lora(
-            mlp, adapters, orig_expert_install, overlap_chunks=overlap_chunks, use_deepep=use_deepep
+            mlp,
+            adapters,
+            orig_expert_install,
+            overlap_chunks=overlap_chunks,
+            use_deepep=use_deepep,
+            use_symm_1wave=use_symm_1wave,
         )
 
     expert_slots_mod.install_expert_slot_routing = patched_expert_install
@@ -1112,11 +1138,16 @@ def install_gen6_pre_init(gen: str) -> None:
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
         "gen11_cutedsl_bf16_chunked_lm",
+        "gen12_cutedsl_bf16_megakernel",
     ):
         from miles.kernels.softmax.fused_ce import patch_vocab_parallel_cross_entropy
 
         patch_vocab_parallel_cross_entropy(enable_chunked_lm_head=use_chunked_lm)
-    if gen in ("gen10_cutedsl_bf16_turbo", "gen11_cutedsl_bf16_chunked_lm"):
+    if gen in (
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+        "gen12_cutedsl_bf16_megakernel",
+    ):
         from miles.kernels.attention.fused_gdn import patch_fused_gdn
 
         patch_fused_gdn()
@@ -1126,6 +1157,7 @@ def install_gen6_pre_init(gen: str) -> None:
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
         "gen11_cutedsl_bf16_chunked_lm",
+        "gen12_cutedsl_bf16_megakernel",
     ):
         _patch_qsa_fa4_2cta()
         print(f"[spindle-cutedsl] Installed Mega-Fused SM100 patches (gen={gen})", flush=True)
@@ -1134,10 +1166,39 @@ def install_gen6_pre_init(gen: str) -> None:
         print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
 
 
+def _patch_fgao_tensor_release() -> None:
+    """Release FineGrainedActivationOffloadingInterface.tensor on context exit.
+
+    Megatron-LM's TransformerLayer stores `self.mlp_norm_manager = self.off_interface(...)`,
+    which otherwise retains the previous step's hidden_states and full autograd graph
+    across iterations even when offloading is disabled.
+    """
+    try:
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            FineGrainedActivationOffloadingInterface,
+        )
+    except ImportError:
+        return
+    if getattr(FineGrainedActivationOffloadingInterface, "_spindle_exit_patched", False):
+        return
+    orig_exit = FineGrainedActivationOffloadingInterface.__exit__
+
+    def _exit_release(self: Any, *args: Any) -> Any:
+        try:
+            return orig_exit(self, *args)
+        finally:
+            self.tensor = None
+
+    FineGrainedActivationOffloadingInterface.__exit__ = _exit_release
+    FineGrainedActivationOffloadingInterface._spindle_exit_patched = True
+
+
 def _install_epoch_invalidation_hooks() -> None:
     """Bump _OPT_EPOCH on module-level lora_model.optim_step and adapter slot mutations."""
     import miles.backends.megatron_utils.lora.model as lora_model_mod
     from miles.backends.megatron_utils.lora.native.modules.linear import NativeMultiLoRAAdapter
+
+    _patch_fgao_tensor_release()
 
     if not getattr(lora_model_mod, "_spindle_epoch_hooked", False):
         orig_opt = lora_model_mod.optim_step

@@ -19,9 +19,14 @@ def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
 
 @pytest.mark.parametrize(
     "gen",
-    ["gen9_cutedsl_bf16_opt", "gen10_cutedsl_bf16_turbo", "gen11_cutedsl_bf16_chunked_lm"],
+    [
+        "gen9_cutedsl_bf16_opt",
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+        "gen12_cutedsl_bf16_megakernel",
+    ],
 )
-def test_gen9_to_11_registered_in_active_generation(monkeypatch: pytest.MonkeyPatch, gen: str) -> None:
+def test_gen9_to_12_registered_in_active_generation(monkeypatch: pytest.MonkeyPatch, gen: str) -> None:
     from miles.backends.megatron_utils.lora.native.modules.cutedsl_multilora import active_generation
 
     monkeypatch.setenv("MILES_CUTEDSL_MULTILORA_GEN", gen)
@@ -244,3 +249,86 @@ def test_wgrad_tma_smem_zero_partial_tails_deterministic() -> None:
                 assert _rel_l2(out1[s, e], ref) < 5e-3
     finally:
         torch.use_deterministic_algorithms(prev_det)
+
+
+@pytest.mark.parametrize(
+    ("w_major", "k_base", "k_lora", "n_out"),
+    [("K", 512, 32, 2048), ("MN", 1024, 64, 2048)],
+)
+def test_cute_fused_base_lora_gemm_scatter_parity(
+    w_major: str, k_base: int, k_lora: int, n_out: int
+) -> None:
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("SM100 Blackwell tcgen05 required")
+    from miles.kernels.lora.cutedsl_fused_moe import cute_fused_base_lora_gemm
+    from miles.kernels.lora.cutedsl_multilora import build_moe_tile_table
+    from miles.kernels.lora.cutedsl_scatter_moe import cute_fused_base_lora_gemm_scatter
+
+    torch.manual_seed(53)
+    E, S, peers, slots_per_peer = 8, 4, 4, 2048
+    run_lens = torch.randint(40, 140, (E, S), dtype=torch.int32, device="cuda")
+    M = int(run_lens.sum().item())
+    cnts_e = run_lens.sum(dim=1).to(torch.int32)
+    slot_of_row = (
+        torch.arange(S, dtype=torch.int32, device="cuda").view(1, S).expand(E, S).reshape(-1)
+    ).repeat_interleave(run_lens.reshape(-1))
+    tab = build_moe_tile_table(
+        cnts_e, slot_of_row, num_slots=S, num_experts=E, num_rows=M, single_slot=-1, bm=128, ep_size=1
+    )
+
+    x = torch.randn((M, k_base), dtype=torch.bfloat16, device="cuda") * 0.5
+    z = torch.randn((M, k_lora), dtype=torch.bfloat16, device="cuda") * 0.5
+    if w_major == "K":
+        w_base = torch.randn((E, n_out, k_base), dtype=torch.bfloat16, device="cuda") * 0.05
+        w_lora = torch.randn((S, E, n_out, k_lora), dtype=torch.bfloat16, device="cuda") * 0.05
+    else:
+        w_base = torch.randn((E, k_base, n_out), dtype=torch.bfloat16, device="cuda") * 0.05
+        w_lora = torch.randn((S, E, k_lora, n_out), dtype=torch.bfloat16, device="cuda") * 0.05
+
+    ref = cute_fused_base_lora_gemm(
+        x, w_base, z, w_lora, tab, n_out=n_out, w_base_major=w_major, w_lora_major=w_major
+    )
+
+    # Unique (dst_rank, dst_slot) per row mimicking SymmMem peer combine buffers.
+    peer_bufs = [torch.zeros((slots_per_peer, n_out), dtype=torch.bfloat16, device="cuda") for _ in range(peers)]
+    peer_ptrs = torch.tensor([b.data_ptr() for b in peer_bufs], dtype=torch.int64, device="cuda")
+    perm = torch.randperm(peers * slots_per_peer, device="cuda")[:M].to(torch.int32)
+    dst_rank = (perm // slots_per_peer).contiguous()
+    dst_slot = (perm % slots_per_peer).contiguous()
+
+    cute_fused_base_lora_gemm_scatter(
+        x,
+        w_base,
+        z,
+        w_lora,
+        peer_ptrs,
+        dst_rank,
+        dst_slot,
+        tab,
+        n_out=n_out,
+        w_base_major=w_major,
+        w_lora_major=w_major,
+    )
+    torch.cuda.synchronize()
+    stacked = torch.stack(peer_bufs, dim=0)
+    got = stacked[dst_rank.long(), dst_slot.long()]
+    assert _rel_l2(got, ref) < 2e-3
+    assert torch.equal(got, ref)
+
+
+def test_fgao_exit_releases_tensor_reference() -> None:
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+        FineGrainedActivationOffloadingInterface,
+    )
+    from miles.backends.megatron_utils.lora.native.modules.gen6_megafused import (
+        _patch_fgao_tensor_release,
+    )
+
+    _patch_fgao_tensor_release()
+    x = torch.randn((4, 8), device="cuda", requires_grad=True)
+    y = x * 2.0
+    mgr = FineGrainedActivationOffloadingInterface(False, y, "mlp_norm")
+    with mgr as out:
+        assert out is y
+    assert mgr.tensor is None
+

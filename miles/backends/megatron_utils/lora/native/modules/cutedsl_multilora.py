@@ -40,6 +40,7 @@ _MEGAFUSED_GENERATIONS = frozenset(
         "gen9_cutedsl_bf16_opt",
         "gen10_cutedsl_bf16_turbo",
         "gen11_cutedsl_bf16_chunked_lm",
+        "gen12_cutedsl_bf16_megakernel",
     }
 )
 

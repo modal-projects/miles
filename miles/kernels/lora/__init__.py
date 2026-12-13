@@ -14,6 +14,7 @@ from miles.kernels.lora.cutedsl_multilora import (
     cute_tile_wgrad,
     extract_slot_ids_fused,
 )
+from miles.kernels.lora.cutedsl_scatter_moe import cute_fused_base_lora_gemm_scatter
 
 __all__ = [
     "MoETileTable",
@@ -21,6 +22,7 @@ __all__ = [
     "build_moe_tile_table",
     "cute_fused_base_lora_fc1_swiglu",
     "cute_fused_base_lora_gemm",
+    "cute_fused_base_lora_gemm_scatter",
     "cute_tile_expand_add_",
     "cute_tile_shrink",
     "cute_tile_wgrad",
