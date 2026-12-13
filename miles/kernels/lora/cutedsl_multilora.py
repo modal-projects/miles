@@ -27,9 +27,9 @@ Designed for the high-batch-size, compute-bound multi-LoRA MoE training regime
    output (for dA), and optional deterministic split-M for low-group-count shapes.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
 
 import torch
 
@@ -45,15 +45,19 @@ try:
     import triton.language as tl
 
     _HAS_CUTEDSL = True
-    _triton_jit = triton.jit
-    _cute_jit = cute.jit
-    _cute_kernel = cute.kernel
 except ImportError:  # CPU-only test hosts do not ship nvidia-cutlass-dsl or triton.
     _HAS_CUTEDSL = False
-    cutlass = cute = utils = sm100_utils = ir = llvm = cpasync = tcgen05 = triton = tl = None  # type: ignore[assignment]
-    _triton_jit = lambda fn: fn  # noqa: E731
-    _cute_jit = lambda fn: fn  # noqa: E731
-    _cute_kernel = lambda fn: fn  # noqa: E731
+    cutlass = SimpleNamespace(Float32=Any, Int32=Any, Int64=Any, BFloat16=Any)  # type: ignore[assignment]
+    cute = SimpleNamespace(  # type: ignore[assignment]
+        Tensor=Any,
+        TiledMma=Any,
+        CopyAtom=Any,
+        ComposedLayout=Any,
+        jit=lambda fn: fn,
+        kernel=lambda fn: fn,
+    )
+    triton = SimpleNamespace(jit=lambda fn: fn)  # type: ignore[assignment]
+    utils = sm100_utils = ir = llvm = cpasync = tcgen05 = tl = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # PTX helpers (exact SM100/SM103 idioms matching sglang/srt/lora/backend/blackwell)
@@ -153,7 +157,7 @@ class MoETileTable:
     bm: int = 128
 
 
-@_triton_jit
+@triton.jit
 def _extract_slot_ids_by_expert_kernel(
     routing_map_ptr,  # [T, E] bool/uint8
     slot_ids_ptr,  # [T] int32
@@ -211,7 +215,7 @@ def extract_slot_ids_fused(routing_map: torch.Tensor, slot_ids: torch.Tensor, to
     return out
 
 
-@_triton_jit
+@triton.jit
 def _build_tiles_single_slot_kernel(
     expert_offs_ptr,
     tiles_ptr,
@@ -247,7 +251,7 @@ def _build_tiles_single_slot_kernel(
             tl.store(tile_next_ptr + tid, nxt)
 
 
-@_triton_jit
+@triton.jit
 def _build_tiles_multi_slot_kernel(
     expert_offs_ptr,
     slot_of_row_ptr,
@@ -275,8 +279,8 @@ def _build_tiles_multi_slot_kernel(
     cur_slot = tl.load(slot_of_row_ptr + r0)
     pos = r0 + 1
 
-    # Walk in vectorized 128-element chunks to skip over long same-slot runs in O(n/128).
-    offs_vec = tl.arange(0, 128)
+    # Walk in vectorized 512-element chunks to skip over long same-slot runs in O(n/512).
+    offs_vec = tl.arange(0, 512)
     while pos < r1:
         idx = pos + offs_vec
         mask = idx < r1
@@ -284,10 +288,9 @@ def _build_tiles_multi_slot_kernel(
         diff = (vals != cur_slot) & mask
         has_diff = tl.sum(diff.to(tl.int32), axis=0) > 0
         if not has_diff:
-            pos = tl.minimum(pos + 128, r1)
+            pos = tl.minimum(pos + 512, r1)
         else:
-            # Find first index in chunk where slot != cur_slot
-            big = tl.where(diff, offs_vec, 128)
+            big = tl.where(diff, offs_vec, 512)
             first_diff = tl.min(big, axis=0)
             run_end = pos + first_diff
             run_len = run_end - cur_start
@@ -520,7 +523,7 @@ class CuteTileGroupedShrink:
         # Double-buffered TMEM accumulators: 2 * BN FP32 columns
         self.tmem_cols = max(32, 1 << (2 * self.BN - 1).bit_length())
 
-    @_cute_jit
+    @cute.jit
     def __call__(
         self,
         x: cute.Tensor,  # [M, x_stride0] BF16 (dynamic M)
@@ -608,7 +611,7 @@ class CuteTileGroupedShrink:
             use_pdl=True,
         )
 
-    @_cute_kernel
+    @cute.kernel
     def kernel(
         self,
         mma: cute.TiledMma,
@@ -914,7 +917,7 @@ class CuteTileGroupedExpandAdd:
         # Double-buffered TMEM: 2 * 128 = 256 FP32 columns
         self.tmem_cols = 256
 
-    @_cute_jit
+    @cute.jit
     def __call__(
         self,
         z: cute.Tensor,  # [M, 2*K if split_gate_up else K] BF16 (dynamic M)
@@ -1020,7 +1023,7 @@ class CuteTileGroupedExpandAdd:
             use_pdl=True,
         )
 
-    @_cute_kernel
+    @cute.kernel
     def kernel(
         self,
         mma: cute.TiledMma,
@@ -1467,7 +1470,7 @@ class CuteTileGroupedWgrad:
         self.tiler = (self.BM, self.BN, self.BK)
         self.tmem_cols = max(32, 1 << (2 * self.BN - 1).bit_length())
 
-    @_cute_jit
+    @cute.jit
     def __call__(
         self,
         x: cute.Tensor,  # [M, x_stride0] BF16 (dynamic M)
@@ -1527,6 +1530,7 @@ class CuteTileGroupedWgrad:
             empty: cute.struct.MemRange[cutlass.Int64, S]
             acc_full: cute.struct.MemRange[cutlass.Int64, 2]
             acc_empty: cute.struct.MemRange[cutlass.Int64, 2]
+            tail_bar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holder: cutlass.Int32
             sA: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, a_total], 1024]
             sB: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, b_total], 1024]
@@ -1553,7 +1557,7 @@ class CuteTileGroupedWgrad:
             use_pdl=True,
         )
 
-    @_cute_kernel
+    @cute.kernel
     def kernel(
         self,
         mma: cute.TiledMma,
@@ -1592,6 +1596,7 @@ class CuteTileGroupedWgrad:
         empty = st.empty.data_ptr()
         acc_full = st.acc_full.data_ptr()
         acc_empty = st.acc_empty.data_ptr()
+        tail_bar = st.tail_bar.data_ptr()
 
         if warp == 0:
             with cute.arch.elect_one():
@@ -1601,6 +1606,7 @@ class CuteTileGroupedWgrad:
                 for i in cutlass.range_constexpr(2):
                     cute.arch.mbarrier_init(acc_full + i, 1)
                     cute.arch.mbarrier_init(acc_empty + i, 1)
+                cute.arch.mbarrier_init(tail_bar, 1)
         cute.arch.mbarrier_init_fence()
         if warp == 1:
             cute.arch.alloc_tmem(self.tmem_cols, st.tmem_holder)
@@ -1624,6 +1630,7 @@ class CuteTileGroupedWgrad:
                 cpasync.prefetch_descriptor(tma_a)
                 cpasync.prefetch_descriptor(tma_b)
             step = cutlass.Int32(0)
+            tail_phase = cutlass.Int32(0)
             item = bid
             while item < total_items:
                 sp = item % self.split_m
@@ -1686,9 +1693,19 @@ class CuteTileGroupedWgrad:
                                 tma_b, tBgB[(None, 0)], tBsB[(None, s)], tma_bar_ptr=full + s
                             )
                         else:
-                            # Rare partial tail chunk (< 2% of chunks): fill sB[s] directly with
-                            # zero-masked tail rows via the exact MN-swizzled 2D layout, fence
-                            # async proxy, then issue TMA for sA into full + s.
+                            # Load both sA and sB via TMA, then zero unused tail rows in SMEM.
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive_and_expect_tx(
+                                    tail_bar, self.a_bytes + self.b_bytes
+                                )
+                            cute.copy(
+                                tma_a, tAgA[(None, 0)], tAsA[(None, s)], tma_bar_ptr=tail_bar
+                            )
+                            cute.copy(
+                                tma_b, tBgB[(None, 0)], tBsB[(None, s)], tma_bar_ptr=tail_bar
+                            )
+                            cute.arch.mbarrier_wait(tail_bar, tail_phase)
+                            tail_phase = tail_phase ^ 1
                             lane = tidx
                             sB_stage = cute.make_tensor(
                                 cute.recast_ptr(
@@ -1698,24 +1715,14 @@ class CuteTileGroupedWgrad:
                                 ),
                                 cute.make_layout((self.BN, 64), stride=(1, self.BN)),
                             )
-                            for kk in cutlass.range(64, unroll=1):
-                                if kk < valid_rows:
-                                    sB_stage[lane, kk] = y[r_off + kk, self.y_col_offset + lane]
-                                    if cutlass.const_expr(self.BN == 64):
-                                        sB_stage[lane + 32, kk] = y[
-                                            r_off + kk, self.y_col_offset + lane + 32
-                                        ]
-                                else:
-                                    sB_stage[lane, kk] = cutlass.BFloat16(0.0)
-                                    if cutlass.const_expr(self.BN == 64):
-                                        sB_stage[lane + 32, kk] = cutlass.BFloat16(0.0)
+                            for kk in cutlass.range(valid_rows, 64, unroll=1):
+                                sB_stage[lane, kk] = cutlass.BFloat16(0.0)
+                                if cutlass.const_expr(self.BN == 64):
+                                    sB_stage[lane + 32, kk] = cutlass.BFloat16(0.0)
                             _asm(None, [], "fence.proxy.async.shared::cta;", "~{memory}")
                             cute.arch.sync_warp()
                             with cute.arch.elect_one():
-                                cute.arch.mbarrier_arrive_and_expect_tx(full + s, self.a_bytes)
-                            cute.copy(
-                                tma_a, tAgA[(None, 0)], tAsA[(None, s)], tma_bar_ptr=full + s
-                            )
+                                cute.arch.mbarrier_arrive(full + s)
                         step = step + 1
 
                     # Advance by split_m in linked list

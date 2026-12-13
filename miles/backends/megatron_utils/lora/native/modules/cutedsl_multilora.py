@@ -32,6 +32,17 @@ from miles.kernels.lora.cutedsl_multilora import (
     extract_slot_ids_fused,
 )
 
+_MEGAFUSED_GENERATIONS = frozenset(
+    {
+        "gen6_cutedsl_megafused",
+        "gen7_cutedsl_fast_qsa",
+        "gen8_cutedsl_deepep",
+        "gen9_cutedsl_bf16_opt",
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+    }
+)
+
 SUPPORTED_GENERATIONS = frozenset(
     {
         "gen1_cutedsl_moe",
@@ -39,9 +50,7 @@ SUPPORTED_GENERATIONS = frozenset(
         "gen3_cutedsl_hc_tf32",
         "gen4_cutedsl_system",
         "gen5_cutedsl_qsa_cache",
-        "gen6_cutedsl_megafused",
-        "gen7_cutedsl_fast_qsa",
-        "gen8_cutedsl_deepep",
+        *_MEGAFUSED_GENERATIONS,
     }
 )
 
@@ -1423,7 +1432,7 @@ def _patch_qsa_recompute_cache() -> None:
 
 def install_miles_patches(gen: str) -> None:
     """Install monkeypatches on Miles native multi-LoRA attachment hooks for `gen`."""
-    if gen in ("gen6_cutedsl_megafused", "gen7_cutedsl_fast_qsa", "gen8_cutedsl_deepep"):
+    if gen in _MEGAFUSED_GENERATIONS:
         from miles.backends.megatron_utils.lora.native.modules.gen6_megafused import (
             install_gen6_pre_init,
         )
@@ -1477,7 +1486,7 @@ def install_miles_patches(gen: str) -> None:
 
 def install_post_init(actor: Any, gen: str) -> None:
     """Post-init hook after Megatron/Miles initialize() (re-assert TF32 if enabled)."""
-    if gen in ("gen6_cutedsl_megafused", "gen7_cutedsl_fast_qsa", "gen8_cutedsl_deepep"):
+    if gen in _MEGAFUSED_GENERATIONS:
         from miles.backends.megatron_utils.lora.native.modules.gen6_megafused import (
             install_gen6_post_init,
         )

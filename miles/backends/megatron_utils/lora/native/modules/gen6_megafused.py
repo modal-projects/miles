@@ -376,11 +376,15 @@ def _install_gen6_megafused_expert_lora(
         packed_cache=SimpleNamespace(epoch=-1),
     )
 
-    def _compute_slot_of_row(cur_disp, chunk: tuple[int, int, int] | None, device: torch.device):
+    def _compute_slot_of_row(
+        cur_disp, chunk: tuple[int, int, int] | None, device: torch.device, total_routed: int | None = None
+    ):
         counts = fc1_adapter.token_counts_by_slot
         assert counts is not None
         if isinstance(cur_disp, MoEFlexTokenDispatcher):
-            return compute_deepep_slot_of_row(cur_disp, counts, device, extract_slot_ids_fused)
+            return compute_deepep_slot_of_row(
+                cur_disp, counts, device, extract_slot_ids_fused, total_routed=total_routed
+            )
         if len(counts) == 1:
             return None, 0
         local_tokens = chunk[2] if chunk is not None else cur_disp.hidden_shape_before_permute[0]
@@ -408,7 +412,9 @@ def _install_gen6_megafused_expert_lora(
             slot_of_row.record_stream(torch.cuda.current_stream(device))
             single_slot = -1
         else:
-            slot_of_row, single_slot = _compute_slot_of_row(mlp.token_dispatcher, None, device)
+            slot_of_row, single_slot = _compute_slot_of_row(
+                mlp.token_dispatcher, None, device, total_routed=permuted_local_hidden_states.shape[0]
+            )
 
         per_exp_t = (
             tokens_per_expert.to(device=device, dtype=torch.int32)
@@ -476,7 +482,13 @@ def _install_gen6_megafused_expert_lora(
 # ---------------------------------------------------------------------------
 
 
-def _install_gen6_dense_forward(module: nn.Module, adapter: Any, orig_attach: Any) -> None:
+def _install_gen6_dense_forward(
+    module: nn.Module,
+    adapter: Any,
+    orig_attach: Any,
+    *,
+    enable_chunked_lm_head: bool = False,
+) -> None:
     from miles.backends.megatron_utils.lora.native.modules.linear import (
         LoRALinear,
         LoRASplitAdapter,
@@ -645,7 +657,13 @@ def _install_gen6_dense_forward(module: nn.Module, adapter: Any, orig_attach: An
             res = _run(out, x_rows, pre_z=pre_z, pre_a=pre_a, table=table, scales=scales)
             return (res, bias) if host_returns_bias else res
 
-    module.forward = forward
+    if enable_chunked_lm_head and isinstance(first, LoRAOutputHead):
+        from miles.kernels.softmax.fused_ce import wrap_lm_head_for_chunked_ce
+
+        module.forward = wrap_lm_head_for_chunked_ce(module, adapter, forward)
+        _PATCH_COUNTS["chunked_lm_head"] = _PATCH_COUNTS.get("chunked_lm_head", 0) + 1
+    else:
+        module.forward = forward
     adapter.bind_host(module)
     _PATCH_COUNTS["dense"] += 1
 
@@ -1059,7 +1077,13 @@ def install_gen6_pre_init(gen: str) -> None:
     import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
 
     orig_expert_install = expert_slots_mod.install_expert_slot_routing
-    use_deepep = gen == "gen8_cutedsl_deepep"
+    use_deepep = gen in (
+        "gen8_cutedsl_deepep",
+        "gen9_cutedsl_bf16_opt",
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+    )
+    use_chunked_lm = gen == "gen11_cutedsl_bf16_chunked_lm"
     overlap_chunks = 1 if (gen == "gen6c_cutedsl_megafused_nochunk" or use_deepep) else 2
 
     def patched_expert_install(mlp: nn.Module, adapters: list[Any]) -> None:
@@ -1073,7 +1097,9 @@ def install_gen6_pre_init(gen: str) -> None:
     orig_attach = linear_mod.attach_adapter_forward
 
     def patched_attach(module: nn.Module, adapter: Any) -> None:
-        _install_gen6_dense_forward(module, adapter, orig_attach)
+        _install_gen6_dense_forward(
+            module, adapter, orig_attach, enable_chunked_lm_head=use_chunked_lm
+        )
 
     linear_mod.attach_adapter_forward = patched_attach
     spec_attn_mod.attach_adapter_forward = patched_attach
@@ -1082,10 +1108,27 @@ def install_gen6_pre_init(gen: str) -> None:
 
     _patch_fused_bf16_hc()
     _patch_ple_conv_bwd()
-    if gen in ("gen7_cutedsl_fast_qsa", "gen8_cutedsl_deepep"):
+    if gen in (
+        "gen9_cutedsl_bf16_opt",
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+    ):
+        from miles.kernels.softmax.fused_ce import patch_vocab_parallel_cross_entropy
+
+        patch_vocab_parallel_cross_entropy(enable_chunked_lm_head=use_chunked_lm)
+    if gen in ("gen10_cutedsl_bf16_turbo", "gen11_cutedsl_bf16_chunked_lm"):
+        from miles.kernels.attention.fused_gdn import patch_fused_gdn
+
+        patch_fused_gdn()
+    if gen in (
+        "gen7_cutedsl_fast_qsa",
+        "gen8_cutedsl_deepep",
+        "gen9_cutedsl_bf16_opt",
+        "gen10_cutedsl_bf16_turbo",
+        "gen11_cutedsl_bf16_chunked_lm",
+    ):
         _patch_qsa_fa4_2cta()
-        tag = "Gen 8 Mega-Fused + SM100 2-CTA QSA + DeepEP" if use_deepep else "Gen 7 Mega-Fused + SM100 2-CTA QSA"
-        print(f"[spindle-cutedsl] Installed {tag} patches (gen={gen})", flush=True)
+        print(f"[spindle-cutedsl] Installed Mega-Fused SM100 patches (gen={gen})", flush=True)
     else:
         _patch_qsa_cache_1bit()
         print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
@@ -1123,6 +1166,27 @@ def _install_epoch_invalidation_hooks() -> None:
 
             setattr(NativeMultiLoRAAdapter, fn_name, _wrap(orig_fn))
         NativeMultiLoRAAdapter._spindle_epoch_hooked = True
+
+    try:
+        import miles.backends.megatron_utils.lora.native.checkpoint as ckpt_mod
+        from miles.kernels.lora.deepep_multilora import bump_deepep_route_epoch
+
+        cls = None
+        for obj in vars(ckpt_mod).values():
+            if isinstance(obj, type) and hasattr(obj, "_install_routing"):
+                cls = obj
+                break
+        if cls is not None and not getattr(cls, "_spindle_route_hooked", False):
+            orig_ir = cls._install_routing
+
+            def wrapped_install_routing(self, counts):
+                bump_deepep_route_epoch()
+                return orig_ir(self, counts)
+
+            cls._install_routing = wrapped_install_routing
+            cls._spindle_route_hooked = True
+    except Exception:
+        pass
 
 
 def install_gen6_post_init(actor: Any, gen: str) -> None:

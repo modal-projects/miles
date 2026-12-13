@@ -17,7 +17,8 @@ into ONE single HBM pass (porting `sglang/srt/lora/backend/blackwell/texperts.py
    dgrad (`MN`, `MN`) — zero ExpandAdd HBM read-modify-write passes!
 """
 
-from __future__ import annotations
+from types import SimpleNamespace
+from typing import Any
 
 import torch
 
@@ -32,15 +33,19 @@ try:
     import triton.language as tl
 
     _HAS_CUTEDSL = True
-    _triton_jit = triton.jit
-    _cute_jit = cute.jit
-    _cute_kernel = cute.kernel
 except ImportError:  # CPU-only test hosts do not ship nvidia-cutlass-dsl or triton.
     _HAS_CUTEDSL = False
-    cutlass = cute = utils = sm100_utils = ir = cpasync = tcgen05 = triton = tl = None  # type: ignore[assignment]
-    _triton_jit = lambda fn: fn  # noqa: E731
-    _cute_jit = lambda fn: fn  # noqa: E731
-    _cute_kernel = lambda fn: fn  # noqa: E731
+    cutlass = SimpleNamespace(Float32=Any, Int32=Any, Int64=Any, BFloat16=Any)  # type: ignore[assignment]
+    cute = SimpleNamespace(  # type: ignore[assignment]
+        Tensor=Any,
+        TiledMma=Any,
+        CopyAtom=Any,
+        ComposedLayout=Any,
+        jit=lambda fn: fn,
+        kernel=lambda fn: fn,
+    )
+    triton = SimpleNamespace(jit=lambda fn: fn)  # type: ignore[assignment]
+    utils = sm100_utils = ir = cpasync = tcgen05 = tl = None  # type: ignore[assignment]
 
 from miles.kernels.lora.cutedsl_multilora import (
     MoETileTable,
@@ -119,7 +124,7 @@ class CuteFusedBaseLoRAFC1SwiGLU:
         # Double-buffered 128x256 TMEM accumulators = exact 512 TMEM columns on B300!
         self.tmem_cols = 512
 
-    @_cute_jit
+    @cute.jit
     def __call__(
         self,
         x: cute.Tensor,  # [M, H] BF16 (dynamic M)
@@ -273,7 +278,7 @@ class CuteFusedBaseLoRAFC1SwiGLU:
             use_pdl=True,
         )
 
-    @_cute_kernel
+    @cute.kernel
     def kernel(
         self,
         mma256: cute.TiledMma,
@@ -796,7 +801,7 @@ class CuteFusedBaseLoRAGemm:
         self.tiler_lora = (128, 256, k_lora)
         self.tmem_cols = 512
 
-    @_cute_jit
+    @cute.jit
     def __call__(
         self,
         x: cute.Tensor,
@@ -951,7 +956,7 @@ class CuteFusedBaseLoRAGemm:
             use_pdl=True,
         )
 
-    @_cute_kernel
+    @cute.kernel
     def kernel(
         self,
         mma_base: cute.TiledMma,
@@ -1485,7 +1490,7 @@ def cute_fused_base_lora_gemm(
 # ---------------------------------------------------------------------------
 
 
-@_triton_jit
+@triton.jit
 def _fused_weighted_swiglu_bwd_kernel(
     da_ptr,  # [M, I] bf16
     h_ptr,  # [M, 2*I] bf16 (gate in [0:I], up in [I:2*I])
