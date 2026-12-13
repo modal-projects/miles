@@ -79,6 +79,8 @@ class GatewayConfig:
     trains_unembed: bool = False
     # download URLs are built from it; None: from the URL each request arrived at, wrong behind an ingress
     public_url: str | None = None
+    # optional separate root for sampler_weights (e.g. a fast local/shared volume engines mount); None: checkpoint_root
+    sampler_root: str | None = None
     # the engines can replace a loaded adapter in place, which kind="inflight" saves need
     supports_inflight: bool = True
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots

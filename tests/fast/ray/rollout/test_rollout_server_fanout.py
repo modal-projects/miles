@@ -41,13 +41,25 @@ class _RecordingCell:
     async def abort_all(self):
         self.calls.append(("abort_all", {}))
 
-    async def upsert_lora_adapter(self, lora_name, lora_path):
-        self.calls.append(("upsert_lora_adapter", dict(lora_name=lora_name, lora_path=lora_path)))
+    @property
+    def api_client(self):
+        return None
+
+    async def update_lora_adapter(self, lora_name, lora_path, weight_version, *, api_client=None):
+        self.calls.append(
+            (
+                "update_lora_adapter",
+                dict(lora_name=lora_name, lora_path=lora_path, weight_version=weight_version),
+            )
+        )
+
+    async def unload_lora_adapter(self, lora_name, *, api_client=None):
+        self.calls.append(("unload_lora_adapter", dict(lora_name=lora_name)))
 
 
 class _RefusingCell(_RecordingCell):
-    async def upsert_lora_adapter(self, lora_name, lora_path):
-        request = httpx.Request("POST", "http://engine/load_lora_adapter")
+    async def update_lora_adapter(self, lora_name, lora_path, weight_version, *, api_client=None):
+        request = httpx.Request("POST", "http://engine/update_lora_adapter")
         response = httpx.Response(400, text="cannot load", request=request)
         raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
 
@@ -182,7 +194,19 @@ class TestAbortFanOut:
                 await srv.abort_all()
 
 
-class TestLoraUpsertFanOut:
+class _BlockingUpdateCell(_RecordingCell):
+    def __init__(self, *, cell_id: str, started: asyncio.Event, release: asyncio.Event):
+        super().__init__(cell_id=cell_id, needs_offload=False)
+        self._started = started
+        self._release = release
+
+    async def update_lora_adapter(self, lora_name, lora_path, weight_version, *, api_client=None):
+        self._started.set()
+        await self._release.wait()
+        await super().update_lora_adapter(lora_name, lora_path, weight_version, api_client=api_client)
+
+
+class TestLoraUpdateFanOut:
     async def test_one_engines_refusal_is_its_value_and_every_other_addressable_engine_still_loads(self):
         """The gateway records which engines hold the adapter; a raise would hide the ones that loaded it."""
         loaded = _RecordingCell(cell_id="a", needs_offload=False)
@@ -190,11 +214,38 @@ class TestLoraUpsertFanOut:
         gated = _RecordingCell(cell_id="c", needs_offload=False, addressable=False)
         srv = _make_server([loaded, refusing, gated])
 
+        errors = await srv.update_lora_adapter("m@@inflight", "/exports/m/3", weight_version="3")
         async with srv.context_lock:
-            errors = await srv.upsert_lora_adapter("m@@inflight", "/exports/m/3")
             keys = srv.engine_keys()
 
         assert keys == ["a@h", "b@h"]
         assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
-        assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
+        assert loaded.calls == [
+            ("update_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3", weight_version="3"))
+        ]
+        assert gated.calls == []
+
+    async def test_update_lora_adapter_releases_controller_lock_during_http_fanout(self):
+        """Concurrent adapter updates and health ticks must not block on an in-flight /update_lora_adapter."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        cell = _BlockingUpdateCell(cell_id="a", started=started, release=release)
+        srv = _make_server([cell])
+
+        task = asyncio.create_task(srv.update_lora_adapter("m@@inflight", "/exports/m/1", weight_version="1"))
+        await started.wait()
+        assert not srv.context_lock.locked
+        async with srv.context_lock:
+            assert srv.engine_keys() == ["a@h"]
+        release.set()
+        assert await task == {"a@h": None}
+
+    async def test_unload_lora_adapter_fans_out_off_lock(self):
+        loaded = _RecordingCell(cell_id="a", needs_offload=False)
+        gated = _RecordingCell(cell_id="b", needs_offload=False, addressable=False)
+        srv = _make_server([loaded, gated])
+
+        errors = await srv.unload_lora_adapter("m@@inflight")
+        assert errors == {"a@h": None}
+        assert loaded.calls == [("unload_lora_adapter", dict(lora_name="m@@inflight"))]
         assert gated.calls == []

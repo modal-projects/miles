@@ -199,13 +199,21 @@ class FakeBackend:
     async def engine_keys(self):
         return frozenset(self.engine_adapters)
 
-    async def publish_adapter(self, lora_name, lora_path):
-        failure = self._record("publish_adapter", lora_name=lora_name, lora_path=lora_path)
+    async def publish_adapter(self, lora_name, lora_path, weight_version=None):
+        failure = self._record(
+            "publish_adapter", lora_name=lora_name, lora_path=lora_path, weight_version=weight_version
+        )
         if failure is not None:
             return failure
         for adapters in self.engine_adapters.values():
             adapters[lora_name] = lora_path
         return {"engine_keys": frozenset(self.engine_adapters)}
+
+    async def withdraw_adapter(self, *, lora_name=None, path=None):
+        self._record("withdraw_adapter", lora_name=lora_name, path=path)
+        if lora_name is not None:
+            for adapters in self.engine_adapters.values():
+                adapters.pop(lora_name, None)
 
     async def sample(self, payload, lora_name, lora_path=None, kv_namespace=None):
         if kv_namespace is not None:
