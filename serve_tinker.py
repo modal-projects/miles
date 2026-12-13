@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from contextlib import suppress
 
 import uvicorn
@@ -56,6 +57,11 @@ async def serve(args, *, disposer: Disposer):
     # a second gateway on this root fails here, not after the trainer and engines start; released after they stop
     checkpoint_root_lock = take_checkpoint_root(args.tinker_checkpoint_root)
     disposer.add(checkpoint_root_lock.close)
+    if args.tinker_sampler_root and os.path.realpath(args.tinker_sampler_root) != os.path.realpath(
+        args.tinker_checkpoint_root
+    ):
+        sampler_root_lock = take_checkpoint_root(args.tinker_sampler_root)
+        disposer.add(sampler_root_lock.close)
     capability = init_orchestration_script(ArgvOrchestratorStartupInfo.create(args), disposer=disposer)
     trainer_request = TrainerControllerInitRequest(
         num_rollout=args.num_rollout,
@@ -82,6 +88,7 @@ async def serve(args, *, disposer: Disposer):
         base_model=args.tinker_base_model or args.hf_checkpoint,
         n_slots=args.multi_lora_n_adapters,
         checkpoint_root=args.tinker_checkpoint_root,
+        sampler_root=args.tinker_sampler_root,
         public_url=args.tinker_public_url,
         vocab_size=hf_config.vocab_size,
         exports_tinker_names=bool(lora_layout.tinker_name_renames),

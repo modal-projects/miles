@@ -22,11 +22,17 @@ def parse_tinker_path(path: str) -> tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
+def locate_checkpoint(config: GatewayConfig, model_id: str, kind: str, name: str) -> str:
+    root = config.sampler_root or config.checkpoint_root if kind == "sampler_weights" else config.checkpoint_root
+    return resolve_checkpoint_dir(root, model_id, kind, name)
+
+
 def resolve_checkpoint_dir(checkpoint_root: str, model_id: str, kind: str, name: str) -> str:
-    root = os.path.realpath(checkpoint_root)
+    # the root's own spelling: a symlinked mount's target need not be where other hosts see the files
+    root = os.path.abspath(checkpoint_root)
     path = f"{root}/{model_id}/{kind}/{name}"
     resolved = os.path.realpath(path)
-    assert resolved.startswith(root + os.sep), f"checkpoint path {resolved!r} escapes {root!r}"
+    assert resolved.startswith(os.path.realpath(root) + os.sep), f"checkpoint path {resolved!r} escapes {root!r}"
     return path
 
 
@@ -86,7 +92,7 @@ def resolve_sampler_checkpoint(
         raise UserInputError(
             f"sampling from training checkpoints is not supported: {model_path!r}; use save_weights_for_sampler()"
         )
-    checkpoint_dir = resolve_checkpoint_dir(config.checkpoint_root, model_id, "sampler_weights", name)
+    checkpoint_dir = locate_checkpoint(config, model_id, "sampler_weights", name)
     committed = resolve_sampler_export(checkpoint_dir, tenant, model_id, model_path, resolve_adapter)
     if committed is None:
         # written before commits existed: a plain directory with META.json, served as it is

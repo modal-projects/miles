@@ -186,12 +186,27 @@ class RolloutServer:
         return [_engine_key(cell) for cell in self._addressable_cells()]
 
     @requires_lock
-    async def upsert_lora_adapter(self, lora_name: str, lora_path: str) -> dict[str, str | None]:
-        """Load the adapter on every addressable engine, replacing a same-name one in place; engine key -> error."""
+    def snapshot_lora_cells(self) -> list[tuple[str, ServerCell, SGLangApiClient | None]]:
+        """Capture addressable cells and their API clients under the controller lock."""
+        return [(_engine_key(cell), cell, cell.api_client) for cell in self._addressable_cells()]
 
-        async def _upsert(cell: ServerCell) -> str | None:
+    @lock_exempt
+    async def update_lora_adapter(
+        self,
+        lora_name: str,
+        lora_path: str,
+        weight_version: str,
+        *,
+        targets: list[tuple[str, ServerCell, SGLangApiClient | None]] | None = None,
+    ) -> dict[str, str | None]:
+        """Update the adapter on every addressable engine off-lock; engine key -> error."""
+        if targets is None:
+            async with self.context_lock:
+                targets = self.snapshot_lora_cells()
+
+        async def _update(cell: ServerCell, api_client: SGLangApiClient | None) -> str | None:
             try:
-                await cell.upsert_lora_adapter(lora_name, lora_path)
+                await cell.update_lora_adapter(lora_name, lora_path, weight_version, api_client=api_client)
             except httpx.HTTPStatusError as error:
                 # a value, not a raise: one engine's refusal must not hide what the other engines did
                 return f"{error}: {error.response.text}"
@@ -199,9 +214,32 @@ class RolloutServer:
                 return repr(error)
             return None
 
-        cells = self._addressable_cells()
-        errors = await asyncio.gather(*[_upsert(cell) for cell in cells])
-        return {_engine_key(cell): error for cell, error in zip(cells, errors, strict=True)}
+        errors = await asyncio.gather(*[_update(cell, client) for _, cell, client in targets])
+        return {key: error for (key, _, _), error in zip(targets, errors, strict=True)}
+
+    @lock_exempt
+    async def unload_lora_adapter(
+        self,
+        lora_name: str,
+        *,
+        targets: list[tuple[str, ServerCell, SGLangApiClient | None]] | None = None,
+    ) -> dict[str, str | None]:
+        """Unload an adapter from every addressable engine off-lock; engine key -> error."""
+        if targets is None:
+            async with self.context_lock:
+                targets = self.snapshot_lora_cells()
+
+        async def _unload(cell: ServerCell, api_client: SGLangApiClient | None) -> str | None:
+            try:
+                await cell.unload_lora_adapter(lora_name, api_client=api_client)
+            except httpx.HTTPStatusError as error:
+                return f"{error}: {error.response.text}"
+            except httpx.HTTPError as error:
+                return repr(error)
+            return None
+
+        errors = await asyncio.gather(*[_unload(cell, client) for _, cell, client in targets])
+        return {key: error for (key, _, _), error in zip(targets, errors, strict=True)}
 
     @requires_lock
     async def abort_all(self) -> None:

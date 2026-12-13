@@ -21,3 +21,10 @@ class TinkerConfig(BaseConfig):
             "ingress; download URLs are built from it (default: the URL each request arrived at)"
         ),
     ] = None
+    tinker_sampler_root: A[
+        str | None,
+        Arg(
+            help="Directory for sampler saves, the adapters the engines serve, apart from training checkpoints and "
+            "downloads (default: --tinker-checkpoint-root)"
+        ),
+    ] = None
