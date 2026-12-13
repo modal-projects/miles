@@ -209,6 +209,9 @@ class FakeBackend:
             adapters[lora_name] = lora_path
         return {"engine_keys": frozenset(self.engine_adapters)}
 
+    async def publish_snapshot(self, path):
+        return self._record("publish_snapshot", path=path)
+
     async def withdraw_adapter(self, *, lora_name=None, path=None):
         self._record("withdraw_adapter", lora_name=lora_name, path=path)
         if lora_name is not None:
