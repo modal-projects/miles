@@ -7,6 +7,7 @@ import uvicorn
 
 from miles.backends.training_utils.checkpoint.adapter.parametrization import base_model_fingerprint
 from miles.ray.placement_group import create_trainer_handles
+from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.specs.inference import compute_router_providers, create_inference_controller_handle
 from miles.ray.specs.train import ACTOR_ROLE, compute_trainer_configs
@@ -70,7 +71,8 @@ async def serve(args, *, disposer: Disposer):
         ckpt_load_config=ckpt_load_config,
     )
 
-    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+    if args.starts_inference_engines:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
     inference_controller = create_inference_controller_handle(capability=capability)
     await inference_controller.init()
     disposer.add(inference_controller)
@@ -103,10 +105,23 @@ async def serve(args, *, disposer: Disposer):
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
         # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
-        # never serve the gateway
-        supports_inflight=all(group.pp_size == 1 for group in args.sglang.models[0].server_groups),
+        # never serve the gateway; an external rollout service serves inflight adapters via POST /adapters
+        supports_inflight=(
+            True
+            if args.rollout_external_url is not None
+            else (
+                all(group.pp_size == 1 for group in args.sglang.models[0].server_groups)
+                if args.starts_inference_engines and args.sglang.models
+                else False
+            )
+        ),
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    router_url, external_rollout = f"http://{args.sglang_router_ip}:{args.sglang_router_port}", None
+    if args.rollout_external_url is not None:
+        external_rollout = ExternalRollout(args.rollout_external_url)
+        router_url = await external_rollout.inference_url()
+        await external_rollout.serve(-1, publication={"kind": "adapters"})
+    model_name = args.sglang.models[0].name if args.starts_inference_engines and args.sglang.models else None
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
         args.raw_megatron.base_args["tensor_model_parallel_size"]
@@ -121,7 +136,8 @@ async def serve(args, *, disposer: Disposer):
             dp_size=dp_size,
             inference_controller=inference_controller,
             # resolve_router_addrs sets sglang_router_ip/port to the first model's router
-            model_name=args.sglang.models[0].name,
+            model_name=model_name,
+            external_rollout=external_rollout,
         ),
         config,
     )

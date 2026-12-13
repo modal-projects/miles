@@ -364,3 +364,45 @@ async def test_publish_and_withdraw_adapter_delegate_to_inference_controller():
         ("update", "actor", "m@@inflight", "/sampler/m/1", "7"),
         ("unload", "actor", "m@@inflight"),
     ]
+
+
+async def test_external_rollout_inflight_snapshot_and_withdraw_wire_calls(monkeypatch):
+    events = []
+
+    class FakeTrainer:
+        async def commit_export(self, path):
+            events.append(("commit", path))
+
+    class FakeExternal:
+        async def publish_adapter(self, *, path=None, lora_name=None, weight_version=None, withdrawn=False):
+            events.append(("publish_adapter", path, lora_name, weight_version, withdrawn))
+
+    backend = MilesBackend(
+        trainer=FakeTrainer(),
+        router_url="https://rollout",
+        lora_layout=None,
+        external_rollout=FakeExternal(),
+    )
+
+    assert await backend.engine_keys() == frozenset({"external"})
+    assert await backend.publish_adapter("m@@inflight", "/adapters/m/.1.abc", weight_version="1") == {
+        "engine_keys": frozenset({"external"})
+    }
+    assert await backend.publish_snapshot("/adapters/m/.snap.def") is None
+    await backend.withdraw_adapter(lora_name="m@@inflight")
+    await backend.withdraw_adapter(path="/adapters/m/.snap.def")
+    assert events == [
+        ("commit", "/adapters/m/.1.abc"),
+        ("publish_adapter", "/adapters/m/.1.abc", "m@@inflight", "1", False),
+        ("commit", "/adapters/m/.snap.def"),
+        ("publish_adapter", "/adapters/m/.snap.def", None, None, False),
+        ("publish_adapter", None, "m@@inflight", None, True),
+        ("commit", "/adapters/m/.snap.def"),
+        ("publish_adapter", "/adapters/m/.snap.def", None, None, True),
+    ]
+
+    monkeypatch.setenv("MILES_ROLLOUT_EXTERNAL_API_KEY", "secret-key")
+    assert backend._sample_headers("m@@inflight") == {
+        "Authorization": "Bearer secret-key",
+        "X-SMG-Routing-Key": "m@@inflight",
+    }

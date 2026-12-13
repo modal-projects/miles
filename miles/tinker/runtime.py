@@ -23,11 +23,12 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
     read_parametrization,
 )
+from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.types import OwnershipError, UserInputError
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME
 from miles.utils import object_store
-from miles.utils.http_utils import post
+from miles.utils.http_utils import post, rollout_external_headers
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE, HfLoraTargets
 from miles.utils.lora.utils import matches_lora_target
 from tinker.types.topk_logprobs import MASK_LOGPROB
@@ -166,6 +167,9 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
     return flags
 
 
+_EXTERNAL_ENGINE_KEYS = frozenset({"external"})
+
+
 class MilesBackend:
     def __init__(
         self,
@@ -174,8 +178,9 @@ class MilesBackend:
         lora_layout: HfLoraTargets,
         dp_size: int = 1,
         *,
-        inference_controller,
-        model_name: str,
+        inference_controller=None,
+        model_name: str | None = None,
+        external_rollout: ExternalRollout | None = None,
     ) -> None:
         self.trainer = trainer
         self.inference_controller = inference_controller
@@ -184,6 +189,7 @@ class MilesBackend:
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+        self.external_rollout = external_rollout
 
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)
@@ -295,10 +301,21 @@ class MilesBackend:
     # -------- sampling --------
 
     async def engine_keys(self) -> frozenset[str]:
+        if self.external_rollout is not None:
+            return _EXTERNAL_ENGINE_KEYS
         return frozenset(await self.inference_controller.get_engine_keys(self.model_name))
 
     async def publish_adapter(self, lora_name: str, lora_path: str, weight_version: str | None = None) -> dict:
         """Update the adapter on every engine, over the one already under that name."""
+        if self.external_rollout is not None:
+            await self.trainer.commit_export(path=lora_path)
+            try:
+                await self.external_rollout.publish_adapter(
+                    path=lora_path, lora_name=lora_name, weight_version=weight_version, withdrawn=False
+                )
+            except httpx.HTTPError as error:
+                return {"error": f"the external rollout did not take {lora_name!r}: {error}"}
+            return {"engine_keys": _EXTERNAL_ENGINE_KEYS}
         errors = await self.inference_controller.update_lora_adapter(
             self.model_name, lora_name, lora_path, weight_version=weight_version or "0"
         )
@@ -307,8 +324,24 @@ class MilesBackend:
             return {"error": f"engines could not load {lora_name!r}: {failed}"}
         return {"engine_keys": frozenset(errors)}
 
+    async def publish_snapshot(self, path: str) -> dict | None:
+        """Stage an immutable snapshot adapter on the external rollout service (no-op for local engines)."""
+        if self.external_rollout is None:
+            return None
+        await self.trainer.commit_export(path=path)
+        try:
+            await self.external_rollout.publish_adapter(path=path, withdrawn=False)
+        except httpx.HTTPError as error:
+            return {"error": f"the external rollout did not take {path}: {error}", "error_category": "server"}
+        return None
+
     async def withdraw_adapter(self, *, lora_name: str | None = None, path: str | None = None) -> None:
-        """Best-effort unload of a retired inflight adapter from the engines."""
+        """Best-effort unload/withdrawal of a retired inflight adapter or deleted snapshot."""
+        if self.external_rollout is not None:
+            if path is not None:
+                await self.trainer.commit_export(path=path)
+            await self.external_rollout.publish_adapter(path=path, lora_name=lora_name, withdrawn=True)
+            return
         if lora_name is not None:
             await self.inference_controller.unload_lora_adapter(self.model_name, lora_name)
 
@@ -353,7 +386,10 @@ class MilesBackend:
 
     def _sample_headers(self, lora_name: str | None) -> dict[str, str] | None:
         # Soft adapter affinity: keeps a tenant sticky to warm engines across updates and separates shared system prompts.
-        return {"X-SMG-Routing-Key": lora_name} if lora_name is not None else None
+        headers = rollout_external_headers()
+        if lora_name is not None:
+            headers["X-SMG-Routing-Key"] = lora_name
+        return headers or None
 
     def _generate_request(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
         # every SDK SamplingParams field, which core has already validated
