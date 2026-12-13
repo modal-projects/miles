@@ -38,6 +38,8 @@ CODECS = {
     "lz4": ("lz4", None),
     "bitcomp": ("bitcomp", None),
     "bitcomp-zstd": ("bitcomp", "zstd"),
+    "gap": ("gap", None),
+    "gap-zstd": ("gap", "zstd"),
 }
 DTYPE_BYTES = {
     "BOOL": 1,
@@ -368,7 +370,8 @@ def sha256(data) -> str:
 
 def configured_codec(initial_sync: bool = False) -> str:
     variable = "GPU_DELTA_INITIAL_SYNC_CODEC" if initial_sync else "GPU_DELTA_CODEC"
-    codec = os.environ.get(variable, "bitcomp-zstd")
+    default = "bitcomp-zstd" if initial_sync else "gap-zstd"
+    codec = os.environ.get(variable, default)
     if codec not in CODECS:
         raise ValueError(f"Expected {variable} to be one of {tuple(CODECS)}")
     return codec
