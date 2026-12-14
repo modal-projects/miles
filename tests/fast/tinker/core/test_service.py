@@ -2033,3 +2033,65 @@ async def test_snapshot_save_publishes_outside_trainer_lock_and_delete_withdraws
 
     await service.delete_checkpoint("tenant", model_id, "sampler_weights/v1")
     assert service.backend.named("withdraw_adapter") == [{"lora_name": None, "path": physical}]
+
+
+async def test_inflight_bpxz_keyframe_does_not_prune_active_published_chain_before_publish(service, monkeypatch):
+    model_id = await created_model(service)
+    record = service.models[model_id]
+
+    # Gate publish_adapter for save 3 (the new keyframe) so we inspect disk BEFORE save 3 publishes.
+    gate = asyncio.Event()
+    orig_publish = service.backend.publish_adapter
+    orig_export = service.backend.export_slot
+    save_num = 0
+
+    async def fake_export(*args, **kwargs):
+        nonlocal save_num
+        save_num += 1
+        written = await orig_export(*args, **kwargs)
+        # Save 1 & 3 are plain keyframes; save 2 is a BPXZ delta depending on save 1.
+        if save_num == 2:
+            (written.path / "adapter_model-00000.safetensors.bpxz").write_bytes(b"bpxz")
+        return written
+
+    async def gated_publish(lora_name, path, *, weight_version):
+        if weight_version == "3":
+            await gate.wait()
+        return await orig_publish(lora_name, path, weight_version=weight_version)
+
+    monkeypatch.setattr(service.backend, "export_slot", fake_export)
+    monkeypatch.setattr(service.backend, "publish_adapter", gated_publish)
+
+    for seq in (1, 2):
+        fut = service.submit(
+            "tenant",
+            "save_weights_for_sampler",
+            {"model_id": model_id, "seq_id": seq, "kind": "inflight", "ttl_seconds": None},
+        )
+        assert (await await_settled(service, "tenant", fut)).state == DONE
+        while record.inflight.published_save < seq:
+            await asyncio.sleep(0.01)
+
+    # Save 3 writes a new keyframe while save 2 is still published: save 1 MUST remain on disk!
+    fut3 = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 3, "kind": "inflight", "ttl_seconds": None},
+    )
+    assert (await await_settled(service, "tenant", fut3)).state == DONE
+    assert 1 in record.inflight.exports_by_save
+    assert 2 in record.inflight.exports_by_save
+
+    # Once save 3 publishes, a subsequent save 4 prunes saves 1 & 2 cleanly.
+    gate.set()
+    while record.inflight.published_save < 3:
+        await asyncio.sleep(0.01)
+    fut4 = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 4, "kind": "inflight", "ttl_seconds": None},
+    )
+    assert (await await_settled(service, "tenant", fut4)).state == DONE
+    assert 1 not in record.inflight.exports_by_save
+    assert 2 not in record.inflight.exports_by_save
+    assert 3 in record.inflight.exports_by_save

@@ -520,6 +520,7 @@ class TinkerService:
         if os.path.lexists(path):
             raise UserInputError(f"sampler weights {version!r} already exist; save under a new name")
         root = os.path.dirname(path)
+        is_inflight = payload["kind"] == "inflight"
         # the tenant's key stays on the gateway; the trainer ranks see only its digest
         written = await self.backend.export_slot(
             slot=record.slot,
@@ -527,6 +528,7 @@ class TinkerService:
             name=version,
             tenant_digest=tenant_digest(record.tenant),
             parametrization_fields=build_parametrization_fields(record, self.config),
+            inflight=is_inflight,
         )
         # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
         try:
@@ -542,9 +544,11 @@ class TinkerService:
             "path": f"tinker://{record.model_id}/sampler_weights/{version}",
         }
         await self._set_expiry_after_commit(result["path"], written.commit_id, payload["ttl_seconds"])
-        if payload["kind"] == "inflight":
+        if is_inflight:
             inflight = record.inflight
             inflight.latest_save += 1
+            if not (written.path / "adapter_model.safetensors.bpxz").is_file():
+                inflight.keyframe_saves.add(inflight.latest_save)
             inflight.exports_by_save[inflight.latest_save] = (result["path"], written.commit_id)
             await self._delete_published_inflight_exports(record)
             # the save is complete at the commit above; the engines catch up behind it
@@ -574,8 +578,15 @@ class TinkerService:
     async def _delete_published_inflight_exports(self, record: ModelRecord) -> None:
         """Requires the trainer lock. Exports older than the published save: no engine loads or reloads them."""
         inflight = record.inflight
+        # Never prune past the latest self-contained keyframe at or before published_save so active
+        # BPXZ delta chains remain reconstructible until the replacement keyframe itself is published.
+        prune_ceiling = (
+            max((s for s in inflight.keyframe_saves if s <= inflight.published_save), default=0)
+            if inflight.keyframe_saves
+            else inflight.published_save
+        )
         async with self._expiry_lock:
-            for save in [save for save in inflight.exports_by_save if save < inflight.published_save]:
+            for save in [save for save in inflight.exports_by_save if save < prune_ceiling]:
                 tinker_path = inflight.exports_by_save[save][0]
                 try:
                     export = await self._resolve_inflight_export(record, save)
@@ -587,6 +598,7 @@ class TinkerService:
                     logger.exception(f"could not delete replaced inflight export {tinker_path}")
                     continue
                 del inflight.exports_by_save[save]
+                inflight.keyframe_saves.discard(save)
 
     async def _resolve_inflight_export(self, record: ModelRecord, save: int) -> tuple[str, str, str] | None:
         """(root, name, physical dir) of an inflight export; None once the tenant deleted it, maybe reusing its name."""

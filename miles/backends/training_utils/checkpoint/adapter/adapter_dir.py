@@ -230,6 +230,7 @@ def write_sampler_export(
     targets: HfLoraTargets,
     *,
     lora_dropout: float,
+    bpxz_encoder=None,
 ) -> None:
     """All ranks call; rank 0 writes ``slot``'s bf16 sampler export into ``directory``, outside any commit."""
     # the sampler layout keeps every expert stacked
@@ -239,7 +240,9 @@ def write_sampler_export(
         slot,
         parametrization,
         targets,
-        lambda *view, stacked_keys: write_sampler_adapter(*view, lora_dropout=lora_dropout),
+        lambda *view, stacked_keys: write_sampler_adapter(
+            *view, lora_dropout=lora_dropout, bpxz_encoder=bpxz_encoder
+        ),
     )
 
 
@@ -325,10 +328,19 @@ def save_sampler_export(
     *,
     tenant_digest: str | None,
     lora_dropout: float,
+    bpxz_encoder=None,
 ) -> UncommittedAdapterDir:
     """All ranks call; rank 0 writes ``slot``'s bf16 sampler export. The caller's committer then commits it."""
     with write_adapter_dir(root, name, tenant_digest=tenant_digest) as written:
-        write_sampler_export(written.path, members, slot, parametrization, targets, lora_dropout=lora_dropout)
+        write_sampler_export(
+            written.path,
+            members,
+            slot,
+            parametrization,
+            targets,
+            lora_dropout=lora_dropout,
+            bpxz_encoder=bpxz_encoder,
+        )
     return written
 
 

@@ -146,6 +146,7 @@ def write_sampler_adapter(
     targets: HfLoraTargets,
     *,
     lora_dropout: float,
+    bpxz_encoder=None,
 ) -> None:
     """bf16 adapter sglang loads from disk; experts stay stacked 3D. Carries its parametrization, so it reads back."""
     tensors = {}
@@ -160,7 +161,14 @@ def write_sampler_adapter(
         tensors[name] = value.to(torch.bfloat16).contiguous()
     # target_modules name the HF modules the adapter applies to, not sglang's tensor names for them
     hf_names = [map_hf_keys_to_peft_keys(key) for key in expanded]
-    save_adapter_to_disk(directory, _adapter_config(parametrization, hf_names, lora_dropout), tensors)
+    config = _adapter_config(parametrization, hf_names, lora_dropout)
+    if bpxz_encoder is not None and bpxz_encoder.enabled:
+        out = Path(directory)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "adapter_config.json").write_text(json.dumps(config, indent=2))
+        bpxz_encoder.write_shard(out, out.name, "adapter_model.safetensors", tensors)
+    else:
+        save_adapter_to_disk(directory, config, tensors)
     write_parametrization(Path(directory), parametrization)
 
 

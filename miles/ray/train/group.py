@@ -681,7 +681,13 @@ class TrainerController:
         )
 
     async def export_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+        self,
+        slot: int,
+        root: str,
+        name: str,
+        tenant_digest: str,
+        parametrization_fields: dict,
+        inflight: bool = False,
     ) -> list:
         return await self._execute_slots(
             "export_slot",
@@ -690,6 +696,7 @@ class TrainerController:
             name=name,
             tenant_digest=tenant_digest,
             parametrization_fields=parametrization_fields,
+            inflight=inflight,
         )
 
     async def commit_export(self, path: str) -> list[None]:

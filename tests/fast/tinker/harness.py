@@ -179,7 +179,7 @@ class FakeBackend:
     def lora_groups(self, target_modules):
         return classify_lora_groups(target_modules, _TARGETS)
 
-    async def export_slot(self, slot, root, name, tenant_digest, parametrization_fields):
+    async def export_slot(self, slot, root, name, tenant_digest, parametrization_fields, inflight: bool = False):
         failure = self._record(
             "export_slot",
             slot=slot,

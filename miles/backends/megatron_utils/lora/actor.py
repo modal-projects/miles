@@ -1,3 +1,4 @@
+import os
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from miles.backends.training_utils.data.rollout import get_rollout_data
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
+from miles.utils.lora.bpxz import BpxzShardEncoder
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.tracking_utils.structured_log import with_logs
 from miles.utils.workers.rpc.common.metadata import rpc
@@ -91,6 +93,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
                 return {"error": mismatch, "error_category": "user"}
             # load_state lands in the slot create_model claimed; it is claimed again at the source's alpha
             lora_model.unload_slot(self.adapter_slots, self.slot_optimizers.pop(slot))
+        self.__dict__.setdefault("_bpxz_encoders", {}).pop(slot, None)
         self.slot_optimizers[slot] = lora_model.load_slot(self.args, self.model, self.adapter_slots, slot, rank, alpha)
         if source is not None:
             lora_checkpoint.load_slot(
@@ -122,9 +125,30 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
     def _checkpoint_members(self) -> "lora_checkpoint.LayerWiseSlotMembers":
         return lora_checkpoint.LayerWiseSlotMembers(self.adapter_slots, self.slot_optimizers)
 
+    def _get_bpxz_encoder(self, slot: int) -> BpxzShardEncoder | None:
+        codec = os.environ.get("MILES_DISK_LORA_CODEC", "bpxz").strip().lower()
+        if codec == "raw":
+            return None
+        encoders = self.__dict__.setdefault("_bpxz_encoders", {})
+        enc = encoders.get(slot)
+        if enc is None:
+            enc = BpxzShardEncoder(
+                enabled=True,
+                min_bytes=int(os.environ.get("MILES_DISK_LORA_MIN_BYTES", str(16 << 20))),
+                keyframe_interval=max(1, int(os.environ.get("MILES_DISK_LORA_KEYFRAME_INTERVAL", "8"))),
+            )
+            encoders[slot] = enc
+        return enc
+
     @with_logs
     def export_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+        self,
+        slot: int,
+        root: str,
+        name: str,
+        tenant_digest: str,
+        parametrization_fields: dict,
+        inflight: bool = False,
     ) -> UncommittedAdapterDir:
         """Write the slot's sampler export under ``root``, uncommitted; the gateway commits it."""
         self._heartbeat.bump()
@@ -141,6 +165,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             targets=self.adapter_slots.targets,
             tenant_digest=tenant_digest,
             lora_dropout=self.args.lora_dropout,
+            bpxz_encoder=self._get_bpxz_encoder(slot) if inflight else None,
         )
 
     @rpc(concurrency_group="commit_export")
@@ -180,6 +205,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
 
     @with_logs
     def unload_slot(self, slot: int) -> dict | None:
+        self.__dict__.setdefault("_bpxz_encoders", {}).pop(slot, None)
         slot_optimizer = self.slot_optimizers.pop(slot)
         lora_model.unload_slot(self.adapter_slots, slot_optimizer)
         return None

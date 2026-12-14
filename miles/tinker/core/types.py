@@ -107,6 +107,8 @@ class InflightState:
     exports_by_save: dict[int, tuple[str, str]] = field(default_factory=dict)
     # every engine holding the adapter holds this save or a newer one
     published_save: int = 0
+    # inflight saves written as self-contained keyframes (older saves stay alive for BPXZ chains)
+    keyframe_saves: set[int] = field(default_factory=set)
     # the engines the last publication loaded the adapter on
     engine_keys: frozenset[str] = frozenset()
     publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
