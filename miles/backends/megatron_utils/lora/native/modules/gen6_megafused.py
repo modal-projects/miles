@@ -1121,6 +1121,7 @@ def install_gen6_pre_init(gen: str) -> None:
     import miles.backends.megatron_utils.lora.native.spec.attention as spec_attn_mod
     import miles.backends.megatron_utils.lora.native.spec.layout as spec_layout_mod
     import miles.backends.megatron_utils.lora.native.spec.lm_head as spec_lm_mod
+    import miles.backends.megatron_utils.lora.native.spec.mlp as spec_mlp_mod
     import miles.backends.megatron_utils.lora.native.spec.moe as spec_moe_mod
 
     orig_expert_install = expert_slots_mod.install_expert_slot_routing
@@ -1158,9 +1159,13 @@ def install_gen6_pre_init(gen: str) -> None:
     spec_attn_mod.attach_adapter_forward = patched_attach
     spec_layout_mod.attach_adapter_forward = patched_attach
     spec_lm_mod.attach_adapter_forward = patched_attach
+    spec_mlp_mod.attach_adapter_forward = patched_attach
 
-    _patch_fused_bf16_hc()
-    _patch_ple_conv_bwd()
+    for _opt_patch in (_patch_fused_bf16_hc, _patch_ple_conv_bwd):
+        try:
+            _opt_patch()
+        except ImportError:
+            pass
     _patch_fgao_tensor_release()
     if use_symm_1wave:
         _patch_ckpt_boundary_offload_256k()
@@ -1180,9 +1185,12 @@ def install_gen6_pre_init(gen: str) -> None:
         "gen11_cutedsl_bf16_chunked_lm",
         "gen12_cutedsl_bf16_megakernel",
     ):
-        from miles.kernels.attention.fused_gdn import patch_fused_gdn
+        try:
+            from miles.kernels.attention.fused_gdn import patch_fused_gdn
 
-        patch_fused_gdn()
+            patch_fused_gdn()
+        except ImportError:
+            pass
     if gen in (
         "gen7_cutedsl_fast_qsa",
         "gen8_cutedsl_deepep",
@@ -1191,10 +1199,16 @@ def install_gen6_pre_init(gen: str) -> None:
         "gen11_cutedsl_bf16_chunked_lm",
         "gen12_cutedsl_bf16_megakernel",
     ):
-        _patch_qsa_fa4_2cta()
+        try:
+            _patch_qsa_fa4_2cta()
+        except ImportError:
+            pass
         print(f"[spindle-cutedsl] Installed Mega-Fused SM100 patches (gen={gen})", flush=True)
     else:
-        _patch_qsa_cache_1bit()
+        try:
+            _patch_qsa_cache_1bit()
+        except ImportError:
+            pass
         print(f"[spindle-cutedsl] Installed Gen 6 Mega-Fused pre-init patches (gen={gen})", flush=True)
 
 
@@ -1537,8 +1551,9 @@ def _install_epoch_invalidation_hooks() -> None:
 
 
 def install_gen6_post_init(actor: Any, gen: str) -> None:
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    if not torch.are_deterministic_algorithms_enabled():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     _install_epoch_invalidation_hooks()
 
     print(

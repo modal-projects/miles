@@ -373,3 +373,50 @@ def test_channel_chunked_causal_conv1d_parity(monkeypatch: pytest.MonkeyPatch) -
     assert torch.equal(x2.grad, dx_ref)
     assert torch.equal(conv.weight.grad, dw_ref)
 
+
+def test_clamped_swiglu_fc1_and_bwd_parity() -> None:
+    """ClampedSwiGLU (activation_func_clamp_value) forward + backward parity on SM100."""
+    from miles.kernels.lora.cutedsl_fused_moe import cute_fused_base_lora_fc1_swiglu, fused_swiglu_bwd
+    from miles.kernels.lora.cutedsl_multilora import build_moe_tile_table, cute_tile_shrink
+
+    torch.manual_seed(73)
+    E, S, R, H, inter, clamp = 4, 2, 32, 512, 256, 10.0
+    counts = torch.tensor([140, 96, 128, 70], dtype=torch.int32, device="cuda")
+    M = int(counts.sum().item())
+    sa = torch.cat([torch.sort(torch.randint(0, S, (int(c),), dtype=torch.int32, device="cuda")).values for c in counts])
+    tab = build_moe_tile_table(counts, sa, num_slots=S, num_experts=E, num_rows=M, single_slot=-1, bm=128, ep_size=1)
+    # Large input variance ensures gate/up values exceed +-clamp and exercise the clamping branches.
+    x = torch.randn((M, H), dtype=torch.bfloat16, device="cuda") * 4.0
+    w1 = torch.randn((E, 2 * inter, H), dtype=torch.bfloat16, device="cuda") * 0.2
+    a1 = torch.randn((S, E, 2 * R, H), dtype=torch.bfloat16, device="cuda") * 0.05
+    b1 = torch.randn((S, E, 2 * inter, R), dtype=torch.bfloat16, device="cuda") * 0.05
+    probs = torch.rand((M,), dtype=torch.float32, device="cuda") * 2.5
+    scales = torch.ones((S,), dtype=torch.float32, device="cuda")
+
+    z1 = cute_tile_shrink(x, a1.reshape(S * E * 2 * R, H), tab, n=2 * R, k=H, scales=scales)
+    act, h = cute_fused_base_lora_fc1_swiglu(x, w1, z1, b1, tab, probs=probs, save_h=True, clamp_limit=clamp)
+    assert h is not None
+
+    da = torch.randn((M, inter), dtype=torch.bfloat16, device="cuda")
+    dh, dprobs = fused_swiglu_bwd(da, h, probs=probs, clamp_limit=clamp)
+    assert dprobs is not None
+
+    h_ref = h.float()
+    g, u = h_ref.chunk(2, dim=-1)
+    g_c = g.clamp(max=clamp)
+    u_c = u.clamp(min=-clamp, max=clamp)
+    sig = torch.sigmoid(g_c)
+    silu_g = g_c * sig
+    act_ref = silu_g * u_c * probs[:, None]
+    # Matches Megatron clamped_swiglu_back subgradient convention (<= at boundary).
+    da_f = da.float()
+    dprobs_ref = (da_f * silu_g * u_c).sum(dim=-1)
+    da_w = da_f * probs[:, None]
+    dg_ref = da_w * u_c * sig * (1.0 + g_c * (1.0 - sig)) * (g <= clamp).float()
+    du_ref = da_w * silu_g * ((u >= -clamp) & (u <= clamp)).float()
+    dh_ref = torch.cat([dg_ref, du_ref], dim=-1)
+
+    assert _rel_l2(act, act_ref) < 1e-2
+    assert _rel_l2(dh, dh_ref) < 1e-2
+    assert _rel_l2(dprobs, dprobs_ref) < 1e-3
+

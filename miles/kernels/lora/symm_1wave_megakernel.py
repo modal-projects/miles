@@ -97,15 +97,17 @@ if _HAS_TRITON:
         t0 = ch * chunk_sz
         t1 = tl.minimum(t0 + chunk_sz, T)
         BLOCK_T: tl.constexpr = 64
-        rk = tl.arange(0, TOPK)
+        TOPK_P2: tl.constexpr = 8 if TOPK <= 8 else 16
+        rk = tl.arange(0, TOPK_P2)
+        mk = rk < TOPK
         for d in tl.static_range(WORLD):
             cnt = 0
             t = t0
             while t < t1:
                 rt = t + tl.arange(0, BLOCK_T)
                 mt = rt < t1
-                eids = tl.load(TopkIdx + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None], other=-1)
-                hit = tl.sum((mt[:, None] & ((eids // E_LOC) == d)).to(tl.int32), axis=1) > 0
+                eids = tl.load(TopkIdx + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None] & mk[None, :], other=-1)
+                hit = tl.sum((mt[:, None] & mk[None, :] & ((eids // E_LOC) == d)).to(tl.int32), axis=1) > 0
                 cnt += tl.sum(hit.to(tl.int32), axis=0)
                 t += BLOCK_T
             tl.store(ChunkSendCounts + ch * WORLD + d, cnt)
@@ -127,15 +129,17 @@ if _HAS_TRITON:
         t0 = ch * chunk_sz
         t1 = tl.minimum(t0 + chunk_sz, T)
         BLOCK_T: tl.constexpr = 64
-        rk = tl.arange(0, TOPK)
+        TOPK_P2: tl.constexpr = 8 if TOPK <= 8 else 16
+        rk = tl.arange(0, TOPK_P2)
+        mk = rk < TOPK
         for d in tl.static_range(WORLD):
             cur = tl.load(ChunkSendStarts + ch * WORLD + d)
             t = t0
             while t < t1:
                 rt = t + tl.arange(0, BLOCK_T)
                 mt = rt < t1
-                eids = tl.load(TopkIdx + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None], other=-1)
-                hit = tl.sum((mt[:, None] & ((eids // E_LOC) == d)).to(tl.int32), axis=1) > 0
+                eids = tl.load(TopkIdx + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None] & mk[None, :], other=-1)
+                hit = tl.sum((mt[:, None] & mk[None, :] & ((eids // E_LOC) == d)).to(tl.int32), axis=1) > 0
                 hit_i = hit.to(tl.int32)
                 u = cur + tl.cumsum(hit_i, axis=0) - 1
                 tl.store(OutSendTok + d * CAP_T + u, rt.to(tl.int32), mask=hit)
@@ -160,19 +164,21 @@ if _HAS_TRITON:
         rank_byte_off = tl.full((), MY_RANK, tl.int64) * CAP_T * H_U64 * 8
         dst_base = tl.load(PtrsDedup + dr) + rank_byte_off
         src_base = LocalX.to(tl.int64)
-        col = tl.arange(0, H_U64)
         step = CTAS_PER_PEER * R_TILE
         u0 = pid * R_TILE
         while u0 < n_send:
             u_idx = u0 + tl.arange(0, R_TILE)
             rm = u_idx < n_send
             st = tl.load(SendTok + dr * CAP_T + u_idx, mask=rm, other=0).to(tl.int64)
-            src_ptrs = (src_base + (st[:, None] * H_U64 + col[None, :]) * 8).to(tl.pointer_type(tl.uint64))
-            v = tl.load(src_ptrs, mask=rm[:, None])
-            dst_ptrs = (dst_base + (u_idx[:, None] * H_U64 + col[None, :]) * 8).to(
-                tl.pointer_type(tl.uint64)
-            )
-            tl.store(dst_ptrs, v, mask=rm[:, None], eviction_policy="evict_first")
+            for c0 in tl.static_range(0, H_U64, 512):
+                col = c0 + tl.arange(0, 512)
+                cm = col < H_U64
+                src_ptrs = (src_base + (st[:, None] * H_U64 + col[None, :]) * 8).to(tl.pointer_type(tl.uint64))
+                v = tl.load(src_ptrs, mask=rm[:, None] & cm[None, :])
+                dst_ptrs = (dst_base + (u_idx[:, None] * H_U64 + col[None, :]) * 8).to(
+                    tl.pointer_type(tl.uint64)
+                )
+                tl.store(dst_ptrs, v, mask=rm[:, None] & cm[None, :], eviction_policy="evict_first")
             u0 += step
 
     @triton.jit
@@ -200,15 +206,17 @@ if _HAS_TRITON:
         e1 = tl.load(AllMeta + sr * META_STRIDE + 2) if S_SLOTS > 2 else 2147483647
         e2 = tl.load(AllMeta + sr * META_STRIDE + 3) if S_SLOTS > 3 else 2147483647
         BLOCK_T: tl.constexpr = 64
-        rk = tl.arange(0, TOPK)
+        TOPK_P2: tl.constexpr = 8 if TOPK <= 8 else 16
+        rk = tl.arange(0, TOPK_P2)
+        mk = rk < TOPK
         u_cnt = 0
         t = t0
         while t < t1:
             rt = t + tl.arange(0, BLOCK_T)
             mt = rt < t1
-            eids = tl.load(ids_base + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None], other=-1)
+            eids = tl.load(ids_base + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None] & mk[None, :], other=-1)
             loc_e = eids - E_LO
-            valid = mt[:, None] & (loc_e >= 0) & (loc_e < E_LOC)
+            valid = mt[:, None] & mk[None, :] & (loc_e >= 0) & (loc_e < E_LOC)
             hit = tl.sum(valid.to(tl.int32), axis=1) > 0
             u_cnt += tl.sum(hit.to(tl.int32), axis=0)
             rt_i32 = rt.to(tl.int32)
@@ -261,14 +269,16 @@ if _HAS_TRITON:
         e1 = tl.load(AllMeta + sr * META_STRIDE + 2) if S_SLOTS > 2 else 2147483647
         e2 = tl.load(AllMeta + sr * META_STRIDE + 3) if S_SLOTS > 3 else 2147483647
         BLOCK_T: tl.constexpr = 64
-        rk = tl.arange(0, TOPK)
+        TOPK_P2: tl.constexpr = 8 if TOPK <= 8 else 16
+        rk = tl.arange(0, TOPK_P2)
+        mk = rk < TOPK
         t = t0
         while t < t1:
             rt = t + tl.arange(0, BLOCK_T)
             mt = rt < t1
-            eids = tl.load(ids_base + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None], other=-1)
+            eids = tl.load(ids_base + rt[:, None] * TOPK + rk[None, :], mask=mt[:, None] & mk[None, :], other=-1)
             loc_e = eids - E_LO
-            valid = mt[:, None] & (loc_e >= 0) & (loc_e < E_LOC)
+            valid = mt[:, None] & mk[None, :] & (loc_e >= 0) & (loc_e < E_LOC)
             hit = tl.sum(valid.to(tl.int32), axis=1) > 0
             hit_i = hit.to(tl.int32)
             local_u = u_cur + tl.cumsum(hit_i, axis=0) - 1
@@ -289,11 +299,11 @@ if _HAS_TRITON:
             slot_id_2d = (rt[:, None] * TOPK + rk[None, :]).to(tl.int32)
             p = tl.load(probs_base + slot_id_2d, mask=valid, other=0.0)
             tl.store(OutSR + pos, sr.to(tl.int32), mask=valid)
-            tl.store(OutDedupRow + pos, tl.broadcast_to(dedup_row[:, None], (BLOCK_T, TOPK)), mask=valid)
-            tl.store(OutCompactRow + pos, tl.broadcast_to(compact_row[:, None], (BLOCK_T, TOPK)), mask=valid)
+            tl.store(OutDedupRow + pos, tl.broadcast_to(dedup_row[:, None], (BLOCK_T, TOPK_P2)), mask=valid)
+            tl.store(OutCompactRow + pos, tl.broadcast_to(compact_row[:, None], (BLOCK_T, TOPK_P2)), mask=valid)
             tl.store(OutSS + pos, slot_id_2d, mask=valid)
             tl.store(OutProb + pos, p, mask=valid)
-            tl.store(OutSlot + pos, tl.broadcast_to(sa[:, None], (BLOCK_T, TOPK)), mask=valid)
+            tl.store(OutSlot + pos, tl.broadcast_to(sa[:, None], (BLOCK_T, TOPK_P2)), mask=valid)
             t += BLOCK_T
 
     @triton.jit
@@ -309,11 +319,13 @@ if _HAS_TRITON:
         r_idx = pid * R_TILE + tl.arange(0, R_TILE)
         rm = r_idx < M_TOTAL
         drow = tl.load(DedupRow + r_idx, mask=rm, other=0).to(tl.int64)
-        col = tl.arange(0, H_U64)
         in_u64 = InDedup.to(tl.pointer_type(tl.uint64))
         out_u64 = OutPX.to(tl.pointer_type(tl.uint64))
-        v = tl.load(in_u64 + drow[:, None] * H_U64 + col[None, :], mask=rm[:, None])
-        tl.store(out_u64 + r_idx[:, None] * H_U64 + col[None, :], v, mask=rm[:, None])
+        for c0 in tl.static_range(0, H_U64, 512):
+            col = c0 + tl.arange(0, 512)
+            cm = col < H_U64
+            v = tl.load(in_u64 + drow[:, None] * H_U64 + col[None, :], mask=rm[:, None] & cm[None, :])
+            tl.store(out_u64 + r_idx[:, None] * H_U64 + col[None, :], v, mask=rm[:, None] & cm[None, :])
 
     @triton.jit
     def _scatter_dprobs_kernel(
@@ -678,8 +690,11 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
             z1 = cute_tile_shrink(
                 px, a1_cat.reshape(S * E_local * 2 * R, H), tab, n=2 * R, k=H, scales=scales
             )
+            clamp_limit = float(
+                getattr(getattr(route_cache_holder, "config", None), "activation_func_clamp_value", None) or 0.0
+            )
             act, h_pre = cute_fused_base_lora_fc1_swiglu(
-                px, w1_base, z1, b1_cat, tab, probs=sp, save_h=save_for_bwd
+                px, w1_base, z1, b1_cat, tab, probs=sp, save_h=save_for_bwd, clamp_limit=clamp_limit
             )
             if save_for_bwd and save_compact_px:
                 slices = [
@@ -711,8 +726,11 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
             )
 
         if save_for_bwd:
+            clamp_limit = float(
+                getattr(getattr(route_cache_holder, "config", None), "activation_func_clamp_value", None) or 0.0
+            )
             ctx.pool = pool
-            ctx.meta = (S, E_local, H, inter, R, T_local, M_total, cap_T, topk_probs.dtype, save_compact_px)
+            ctx.meta = (S, E_local, H, inter, R, T_local, M_total, cap_T, topk_probs.dtype, save_compact_px, clamp_limit)
             ctx.route = (send_tok, send_cnt, offs_es, tab, sr, drow, crow, ss, sp)
             ctx.weights = (w1_base, w2_base, a1_cat, b1_gate, b1_up, a2_cat, b2_cat, scales)
             ctx.act = (px_saved, z1, z2, act, h_pre)
@@ -721,7 +739,7 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, dy_in: Tensor) -> tuple[Any, ...]:
         pool: _Symm1WavePool = ctx.pool
-        S, E_local, H, inter, R, T_local, M_total, cap_T, probs_dtype, save_compact_px = ctx.meta
+        S, E_local, H, inter, R, T_local, M_total, cap_T, probs_dtype, save_compact_px, clamp_limit = ctx.meta
         send_tok, send_cnt, offs_es, tab, sr, drow, crow, ss, sp = ctx.route
         w1_base, w2_base, a1_cat, b1_gate, b1_up, a2_cat, b2_cat, scales = ctx.weights
         px_saved, z1, z2, act, h_pre = ctx.act
@@ -772,7 +790,7 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
             )
             ctx.act = None
             del dy_exp, act, z2, dz2
-            dh, dprobs = fused_swiglu_bwd(dact, h_pre, probs=sp)
+            dh, dprobs = fused_swiglu_bwd(dact, h_pre, probs=sp, clamp_limit=clamp_limit)
             del dact, h_pre
             ev_dp = main_s.record_event()
             with torch.cuda.stream(pool.s_aux):
@@ -902,6 +920,96 @@ class _Symm1WavePushScatterMoE(torch.autograd.Function):
         )
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _extract_topk_from_sparse_bf16_kernel(
+        Probs,
+        RMap,
+        OutIdx,
+        OutProbs,
+        T,
+        E_TOTAL: tl.constexpr,
+        TOPK: tl.constexpr,
+    ):
+        """Extract exact (topk_idx [T, TOPK], topk_probs [T, TOPK]) from sparse [T, E] (probs, routing_map)."""
+        t = tl.program_id(0).to(tl.int64)
+        if t >= T:
+            return
+        k = 0
+        row_off = t * E_TOTAL
+        out_off = t * TOPK
+        for e in range(E_TOTAL):
+            m = tl.load(RMap + row_off + e)
+            if m != 0:
+                if k < TOPK:
+                    p = tl.load(Probs + row_off + e).to(tl.float32)
+                    tl.store(OutIdx + out_off + k, e)
+                    tl.store(OutProbs + out_off + k, p)
+                    k += 1
+
+    @triton.jit
+    def _scatter_dprobs_to_sparse_bf16_kernel(
+        TopkIdx,
+        DProbs,
+        GradSparse,
+        T,
+        E_TOTAL: tl.constexpr,
+        TOPK: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        if t >= T:
+            return
+        in_off = t * TOPK
+        out_off = t * E_TOTAL
+        for k in range(TOPK):
+            e = tl.load(TopkIdx + in_off + k).to(tl.int64)
+            dp = tl.load(DProbs + in_off + k)
+            tl.store(GradSparse + out_off + e, dp)
+
+
+class _ExtractTopkRoutingBF16(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, probs: Tensor, routing_map: Tensor, topk: int) -> tuple[Tensor, Tensor]:
+        T, E_total = probs.shape
+        device = probs.device
+        out_idx = torch.zeros((T, topk), dtype=torch.int32, device=device)
+        out_probs = torch.zeros((T, topk), dtype=torch.float32, device=device)
+        if T > 0:
+            _extract_topk_from_sparse_bf16_kernel[(T,)](
+                probs.contiguous(),
+                routing_map.to(torch.uint8).contiguous(),
+                out_idx,
+                out_probs,
+                T,
+                E_TOTAL=E_total,
+                TOPK=topk,
+                num_warps=4,
+            )
+        ctx.save_for_backward(out_idx)
+        ctx.shape = (T, E_total)
+        ctx.dtype = probs.dtype
+        ctx.topk = topk
+        return out_idx, out_probs
+
+    @staticmethod
+    def backward(ctx: Any, _g_idx: Tensor | None, g_probs: Tensor) -> tuple[Tensor, None, None]:
+        (out_idx,) = ctx.saved_tensors
+        T, E_total = ctx.shape
+        grad_sparse = torch.zeros((T, E_total), dtype=ctx.dtype, device=g_probs.device)
+        if T > 0:
+            _scatter_dprobs_to_sparse_bf16_kernel[(T,)](
+                out_idx,
+                g_probs.to(ctx.dtype).contiguous(),
+                grad_sparse,
+                T,
+                E_TOTAL=E_total,
+                TOPK=ctx.topk,
+                num_warps=4,
+            )
+        return grad_sparse, None, None
+
+
 def install_symm_1wave_megakernel(
     mlp: Any,
     fc1_adapter: Any,
@@ -953,15 +1061,10 @@ def install_symm_1wave_megakernel(
 
         routed_topk = _dense_route_topk(mlp.router, hidden_states)
         if routed_topk is None:
-            return original_forward(
-                hidden_states,
-                intermediate_tensors=intermediate_tensors,
-                padding_mask=padding_mask,
-                input_ids=input_ids,
-                packed_seq_params=packed_seq_params,
-            )
-
-        topk_probs, topk_idx = routed_topk
+            probs_sp, rmap_sp = mlp.route(hidden_states, None, input_ids, packed_seq_params)
+            topk_idx, topk_probs = _ExtractTopkRoutingBF16.apply(probs_sp, rmap_sp, topk)
+        else:
+            topk_probs, topk_idx = routed_topk
         orig_shape = hidden_states.shape
         H = orig_shape[-1]
         x_2d = hidden_states.reshape(-1, H)

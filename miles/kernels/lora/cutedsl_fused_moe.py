@@ -80,6 +80,18 @@ def _silu_f32(x: cutlass.Float32) -> cutlass.Float32:
     return x * _rcp_approx_f32(cutlass.Float32(1.0) + e)
 
 
+def _min_f32(a: cutlass.Float32, b: cutlass.Float32) -> cutlass.Float32:
+    return cutlass.Float32(
+        _pure(ir.F32Type.get(), [a.ir_value(), b.ir_value()], "min.f32 $0,$1,$2;", "=f,f,f")
+    )
+
+
+def _max_f32(a: cutlass.Float32, b: cutlass.Float32) -> cutlass.Float32:
+    return cutlass.Float32(
+        _pure(ir.F32Type.get(), [a.ir_value(), b.ir_value()], "max.f32 $0,$1,$2;", "=f,f,f")
+    )
+
+
 # ---------------------------------------------------------------------------
 # Kernel A: Single-Pass 128x256x64 Fused Base FC1 + LoRA-B1 + SwiGLU
 # ---------------------------------------------------------------------------
@@ -102,6 +114,7 @@ class CuteFusedBaseLoRAFC1SwiGLU:
         num_slots: int,
         save_h: bool = True,
         apply_probs: bool = False,
+        clamp_limit: float = 0.0,
         stages: int = 3,
         sms: int = 148,
     ) -> None:
@@ -115,6 +128,7 @@ class CuteFusedBaseLoRAFC1SwiGLU:
         self.S_slots = num_slots
         self.save_h = save_h
         self.apply_probs = apply_probs
+        self.clamp_limit = float(clamp_limit)
         self.stages = stages
         self.sms = sms
         self.k_tiles = k_base // 64
@@ -657,8 +671,18 @@ class CuteFusedBaseLoRAFC1SwiGLU:
                             g1 = r_g[cc * 8 + j * 2 + 1]
                             u0 = r_u[cc * 8 + j * 2 + 0]
                             u1 = r_u[cc * 8 + j * 2 + 1]
-                            a0 = _silu_f32(g0) * u0
-                            a1 = _silu_f32(g1) * u1
+                            if cutlass.const_expr(self.clamp_limit > 0.0):
+                                lim_hi = cutlass.Float32(self.clamp_limit)
+                                lim_lo = cutlass.Float32(-self.clamp_limit)
+                                g0_c = _min_f32(g0, lim_hi)
+                                g1_c = _min_f32(g1, lim_hi)
+                                u0_c = _max_f32(_min_f32(u0, lim_hi), lim_lo)
+                                u1_c = _max_f32(_min_f32(u1, lim_hi), lim_lo)
+                                a0 = _silu_f32(g0_c) * u0_c
+                                a1 = _silu_f32(g1_c) * u1_c
+                            else:
+                                a0 = _silu_f32(g0) * u0
+                                a1 = _silu_f32(g1) * u1
                             if cutlass.const_expr(self.apply_probs):
                                 a0 = a0 * p_row
                                 a1 = a1 * p_row
@@ -1347,6 +1371,7 @@ def cute_fused_base_lora_fc1_swiglu(
     *,
     save_h: bool = True,
     probs: torch.Tensor | None = None,
+    clamp_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     m, k_base = x.shape
     inter = w1_base.shape[1] // 2
@@ -1366,7 +1391,8 @@ def cute_fused_base_lora_fc1_swiglu(
         if apply_probs
         else torch.ones((1,), dtype=torch.float32, device=x.device)
     )
-    key = (k_base, inter, r_lora, table.num_experts, table.num_slots, save_h, apply_probs)
+    clamp_f = float(clamp_limit or 0.0)
+    key = (k_base, inter, r_lora, table.num_experts, table.num_slots, save_h, apply_probs, clamp_f)
     fn = _FUSED_FC1_CACHE.get(key)
     stream = _current_cuda_stream()
     w1_flat = w1_base.view(table.num_experts * 2 * inter, k_base)
@@ -1380,6 +1406,7 @@ def cute_fused_base_lora_fc1_swiglu(
             num_slots=table.num_slots,
             save_h=save_h,
             apply_probs=apply_probs,
+            clamp_limit=clamp_f,
             sms=_sm_count(),
         )
         fn = cute.compile(
@@ -1502,9 +1529,10 @@ def _fused_weighted_swiglu_bwd_kernel(
     M,
     INTER: tl.constexpr,
     HAS_PROBS: tl.constexpr,
+    CLAMP_LIMIT: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
-    """Fused 1-pass weighted SwiGLU backward: computes dh AND exact d_probs in 0 extra HBM passes!"""
+    """Fused 1-pass weighted (optionally clamped) SwiGLU backward: dh + exact d_probs in 1 pass."""
     row = tl.program_id(0).to(tl.int64)
     if row >= M:
         return
@@ -1516,26 +1544,39 @@ def _fused_weighted_swiglu_bwd_kernel(
     g = tl.load(h_ptr + h_base, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(h_ptr + h_base + INTER, mask=mask, other=0.0).to(tl.float32)
 
-    sig = tl.sigmoid(g)
-    silu_g = g * sig
+    if CLAMP_LIMIT > 0.0:
+        g_c = tl.minimum(g, CLAMP_LIMIT)
+        u_c = tl.maximum(tl.minimum(u, CLAMP_LIMIT), -CLAMP_LIMIT)
+    else:
+        g_c = g
+        u_c = u
+
+    sig = tl.sigmoid(g_c)
+    silu_g = g_c * sig
 
     if HAS_PROBS:
         p = tl.load(probs_ptr + row)
-        dprob = tl.sum(da * silu_g * u, axis=0)
+        dprob = tl.sum(da * silu_g * u_c, axis=0)
         tl.store(dprobs_ptr + row, dprob)
         da = da * p
 
     du = da * silu_g
-    dg = da * u * sig * (1.0 + g * (1.0 - sig))
+    dg = da * u_c * sig * (1.0 + g_c * (1.0 - sig))
+    if CLAMP_LIMIT > 0.0:
+        dg = tl.where(g <= CLAMP_LIMIT, dg, 0.0)
+        du = tl.where((u >= -CLAMP_LIMIT) & (u <= CLAMP_LIMIT), du, 0.0)
 
     tl.store(dh_ptr + h_base, dg.to(tl.bfloat16), mask=mask)
     tl.store(dh_ptr + h_base + INTER, du.to(tl.bfloat16), mask=mask)
 
 
 def fused_swiglu_bwd(
-    da: torch.Tensor, h: torch.Tensor, probs: torch.Tensor | None = None
+    da: torch.Tensor,
+    h: torch.Tensor,
+    probs: torch.Tensor | None = None,
+    clamp_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fused 1-pass (weighted) SwiGLU backward: returns (dh [M, 2I], d_probs_or_None)."""
+    """Fused 1-pass (weighted, optionally clamped) SwiGLU backward: returns (dh [M, 2I], d_probs_or_None)."""
     m, inter = da.shape
     dh = torch.empty_like(h)
     has_probs = probs is not None
@@ -1554,7 +1595,17 @@ def fused_swiglu_bwd(
     dprobs_buf = dprobs if has_probs else torch.empty((1,), dtype=torch.float32, device=da.device)
     bi = triton.next_power_of_2(inter)
     _fused_weighted_swiglu_bwd_kernel[(m,)](
-        da, h, probs_f32, dh, dprobs_buf, m, INTER=inter, HAS_PROBS=has_probs, BLOCK_I=bi, num_warps=4
+        da,
+        h,
+        probs_f32,
+        dh,
+        dprobs_buf,
+        m,
+        INTER=inter,
+        HAS_PROBS=has_probs,
+        CLAMP_LIMIT=float(clamp_limit or 0.0),
+        BLOCK_I=bi,
+        num_warps=4,
     )
     if has_probs:
         return dh, dprobs.to(probs.dtype).view_as(probs)
