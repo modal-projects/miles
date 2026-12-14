@@ -263,16 +263,17 @@ class _FakeCudaTensor:
         return self._data
 
 
-class _RecordingTensor(torch.Tensor):
-    @staticmethod
-    def __new__(cls, data: torch.Tensor, copy_non_blocking: list[bool]):
-        tensor = torch.Tensor._make_subclass(cls, data, require_grad=False)
-        tensor._copy_non_blocking = copy_non_blocking
-        return tensor
+def _make_recording_tensor_cls(copy_non_blocking: list[bool]):
+    class _RecordingTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
 
-    def copy_(self, src, non_blocking=False):
-        self._copy_non_blocking.append(non_blocking)
-        return super().copy_(src, non_blocking=non_blocking)
+        def copy_(self, src, non_blocking=False):
+            copy_non_blocking.append(non_blocking)
+            return super().copy_(src, non_blocking=non_blocking)
+
+    return _RecordingTensor
 
 
 def test_cuda_tensors_stage_non_blocking_and_synchronize_once_before_save(tmp_path):
@@ -281,27 +282,28 @@ def test_cuda_tensors_stage_non_blocking_and_synchronize_once_before_save(tmp_pa
 
     pin_attempts: list[bool] = []
     copy_non_blocking: list[bool] = []
+    recording_cls = _make_recording_tensor_cls(copy_non_blocking)
     events: list[str] = []
     real_empty = torch.empty
-    real_save = safetensors.torch.save
+    real_write = __import__("miles.utils.lora.io", fromlist=["write_safetensors_file"]).write_safetensors_file
 
     def fake_empty(*args, **kwargs):
         pin_memory = kwargs.get("pin_memory", False)
         pin_attempts.append(pin_memory)
         if pin_memory:
             raise RuntimeError("pin_memory unavailable in CPU test")
-        return _RecordingTensor(real_empty(*args, **kwargs), copy_non_blocking)
+        return recording_cls(real_empty(*args, **kwargs))
 
-    def fake_save(tensors):
+    def fake_write(path, tensors, **kwargs):
         events.append("save")
-        return real_save({k: v.as_subclass(torch.Tensor) for k, v in tensors.items()})
+        return real_write(path, tensors, **kwargs)
 
     stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
 
     with (
-        patch(f"{_MODULE}.torch.empty", side_effect=fake_empty),
-        patch(f"{_MODULE}.torch.cuda.current_stream", return_value=stream),
-        patch(f"{_MODULE}.safetensors.torch.save", side_effect=fake_save),
+        patch("miles.utils.lora.io.torch.empty", side_effect=fake_empty),
+        patch("miles.utils.lora.io.torch.cuda.current_stream", return_value=stream),
+        patch(f"{_MODULE}.write_safetensors_file", side_effect=fake_write),
         _as_rank(0),
     ):
         rank0.begin_sync(1, None)
@@ -316,7 +318,7 @@ def test_cuda_tensors_stage_non_blocking_and_synchronize_once_before_save(tmp_pa
         assert events == []
         owned_count = len(names[0::2])
         assert copy_non_blocking == [True] * owned_count
-        assert pin_attempts == [True, False] * owned_count
+        assert True in pin_attempts
 
         rank0.finalize(1)
 
@@ -325,11 +327,34 @@ def test_cuda_tensors_stage_non_blocking_and_synchronize_once_before_save(tmp_pa
         assert sorted(loaded) == sorted(names[0::2])
         assert all(torch.equal(t, torch.full((4, 2), 3.0)) for t in loaded.values())
 
-        # A subsequent CPU-only sync must not call stream synchronize again.
+        # Step 2 coalesces the slab once; step 3 performs zero new allocations.
         events.clear()
         rank0.begin_sync(2, None)
-        rank0.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", torch.full((4, 2), 4.0)) for name in names])
+        rank0.send_bucket(
+            [(f"{LORA_ADAPTER_NAME}:{name}", _FakeCudaTensor(torch.full((4, 2), 5.0))) for name in names]
+        )
         rank0.finalize(2)
+        assert events == ["sync", "save"]
+
+        pin_attempts.clear()
+        events.clear()
+        rank0.begin_sync(3, None)
+        rank0.send_bucket(
+            [(f"{LORA_ADAPTER_NAME}:{name}", _FakeCudaTensor(torch.full((4, 2), 6.0))) for name in names]
+        )
+        rank0.finalize(3)
+        assert pin_attempts == []
+        assert events == ["sync", "save"]
+        loaded3 = safetensors.torch.load_file(
+            os.path.join(_version_dir(tmp_path, 3), "adapter_model-00000.safetensors")
+        )
+        assert all(torch.equal(t, torch.full((4, 2), 6.0)) for t in loaded3.values())
+
+        # A subsequent CPU-only sync must not call stream synchronize again.
+        events.clear()
+        rank0.begin_sync(4, None)
+        rank0.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", torch.full((4, 2), 4.0)) for name in names])
+        rank0.finalize(4)
         assert events == ["save"]
 
     rank0.wait_for_prune()

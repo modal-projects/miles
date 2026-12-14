@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -59,6 +60,7 @@ from miles.backends.training_utils.checkpoint.adapter.readers import (
 )
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
 from miles.utils.lora.hf_lora_targets import HfLoraTargets
+from miles.utils.lora.io import PinnedStagingBuffer
 
 TRAINING_STATE_FILENAME = "training_state.json"
 
@@ -241,6 +243,10 @@ def write_sampler_export(
     )
 
 
+_BF16_EXPORT_STAGING_LOCK = threading.Lock()
+_BF16_EXPORT_STAGING = PinnedStagingBuffer()
+
+
 def _write_bf16_export(
     directory: Path,
     members: AdapterCheckpointMembers,
@@ -249,21 +255,24 @@ def _write_bf16_export(
     targets: HfLoraTargets,
     write: Callable[..., None],
 ) -> None:
-    with agree_on_failure_context():
-        # the gathered adapter leaves the GPU before rank 0 splits and copies it;
-        # keep draining the collective stream on a rank-0 CPU copy failure so peers never hang
-        named_tensors: list[tuple[str, torch.Tensor]] = []
-        copy_error: Exception | None = None
-        for key, tensor in members.export_bf16_adapter(slot):
+    with _BF16_EXPORT_STAGING_LOCK:
+        _BF16_EXPORT_STAGING.reset()
+        with agree_on_failure_context():
+            # Stage GPU tensors non-blocking into the reusable pinned slab with one stream sync;
+            # keep draining the collective stream on a copy failure so peer ranks never hang.
+            named_tensors: list[tuple[str, torch.Tensor]] = []
+            copy_error: Exception | None = None
+            for key, tensor in members.export_bf16_adapter(slot):
+                if copy_error is not None:
+                    continue
+                try:
+                    named_tensors.append((key, _BF16_EXPORT_STAGING.stage(tensor)))
+                except Exception as exc:
+                    named_tensors.clear()
+                    copy_error = exc
+            _BF16_EXPORT_STAGING.synchronize()
             if copy_error is not None:
-                continue
-            try:
-                named_tensors.append((key, tensor.cpu()))
-            except Exception as exc:
-                named_tensors.clear()
-                copy_error = exc
-        if copy_error is not None:
-            raise copy_error
+                raise copy_error
         if is_rank0():
             weights = _hf_keyed_bf16_adapter(named_tensors, members, parametrization, targets)
             # Bridge names experts as its checkpoint stores them; native always stacks them, so the family decides

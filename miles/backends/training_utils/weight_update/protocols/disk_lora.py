@@ -13,7 +13,6 @@ from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-import safetensors.torch
 import torch
 import torch.distributed as dist
 
@@ -27,6 +26,7 @@ from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.function_registry import load_function
+from miles.utils.lora.io import PinnedStagingBuffer, write_safetensors_file
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, build_lora_config
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,7 @@ class UpdateWeightFromDiskLora(WeightTransferProtocol):
         self._stage_ranks = 1
         self._stage_bytes: list[int] = [0]
         self._tensors: dict[str, torch.Tensor] = {}
-        self._needs_cuda_sync = False
+        self._staging = PinnedStagingBuffer()
         self._prune_queue: queue.Queue[int] | None = None
         self._prune_thread: threading.Thread | None = None
 
@@ -89,7 +89,7 @@ class UpdateWeightFromDiskLora(WeightTransferProtocol):
     ) -> bool:
         self._stage_bytes = [0] * self._stage_ranks
         self._tensors.clear()
-        self._needs_cuda_sync = False
+        self._staging.reset()
         return True
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
@@ -100,31 +100,17 @@ class UpdateWeightFromDiskLora(WeightTransferProtocol):
             self._stage_bytes[owner] += tensor.numel() * tensor.element_size()
             if owner == self._stage_index:
                 _, hf_key = name.split(":", 1)
-                self._tensors[hf_key] = self._stage_to_cpu(tensor)
-
-    def _stage_to_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
-        if not tensor.is_cuda:
-            return tensor.detach().clone()
-        try:
-            cpu_tensor = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
-        except RuntimeError:
-            cpu_tensor = torch.empty(tensor.shape, dtype=tensor.dtype)
-        cpu_tensor.copy_(tensor.detach(), non_blocking=True)
-        self._needs_cuda_sync = True
-        return cpu_tensor
+                self._tensors[hf_key] = self._staging.stage(tensor)
 
     def finalize(self, weight_version: int) -> None:
-        if self._needs_cuda_sync:
-            torch.cuda.current_stream().synchronize()
-            self._needs_cuda_sync = False
+        self._staging.synchronize()
         version_dir = os.path.join(self.args.update_weight_disk_dir, self._version_name(weight_version))
         tensors, self._tensors = self._tensors, {}
         os.makedirs(version_dir, exist_ok=True)
-        # Serialize in memory and write once so network filesystems avoid per-tensor write calls.
+        # Write directly from the pinned staging slab in parallel chunks (no full-size RAM copy).
         if tensors:
             path = Path(version_dir, f"adapter_model-{dist.get_rank():05d}.safetensors")
-            path.write_bytes(safetensors.torch.save(tensors))
-            os.chmod(path, 0o644)
+            write_safetensors_file(path, tensors, mode=0o644)
         dist.barrier(group=get_gloo_group())
         if dist.get_rank() == 0:
             config = Path(version_dir, "adapter_config.json")
