@@ -622,3 +622,119 @@ def test_write_bf16_export_drains_stream_on_rank0_cpu_copy_error(tmp_path):
         with pytest.raises(MemoryError, match="simulated host OOM"):
             adapter_dir._write_bf16_export(tmp_path, members, 0, None, None, lambda *_a, **_kw: None)
     assert drained == [0, 1, 2]
+
+
+_SHARD_MODS = (
+    "model.layers.0.self_attn.q_proj",
+    "model.layers.0.self_attn.k_proj",
+    "model.layers.0.self_attn.o_proj",
+    "model.layers.0.mlp.down_proj",
+)
+_SHARD_RUN = AdapterParametrization(
+    "m",
+    2,
+    4.0,
+    "canonical_lora",
+    _SHARD_MODS,
+    False,
+    shared_lora_a_groups=(("model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj"),),
+)
+
+
+class _ShardedSamplerMembers(FakeMembers):
+    bf16_adapter_key_style = "peft"
+    bf16_adapter_gather_pp = True
+
+    def __init__(self, tensors: dict[str, torch.Tensor]):
+        super().__init__()
+        self._tensors = tensors
+
+    def export_bf16_adapter_all_ranks(self, slot):
+        return self._tensors.items()
+
+
+def _run_sharded_sampler_export(rank, world_size, port, *, root):
+    from miles.backends.training_utils.checkpoint.adapter.adapter_dir import save_sampler_export
+    from miles.utils.lora.bpxz import BpxzShardEncoder, zstd_available
+
+    init_gloo(rank, world_size, port=port)
+    init_gloo_group()
+    base_a = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    tensors_v1 = {
+        "model.layers.0.self_attn.q_proj.lora_A.weight": base_a,
+        "model.layers.0.self_attn.q_proj.lora_B.weight": torch.full((4, 2), 1.0),
+        "model.layers.0.self_attn.k_proj.lora_A.weight": base_a.clone(),
+        "model.layers.0.self_attn.k_proj.lora_B.weight": torch.full((4, 2), 2.0),
+        "model.layers.0.self_attn.o_proj.lora_A.weight": torch.full((2, 6), 3.0),
+        "model.layers.0.self_attn.o_proj.lora_B.weight": torch.full((4, 2), 4.0),
+        "model.layers.0.mlp.down_proj.lora_A.weight": torch.full((2, 6), 5.0),
+        "model.layers.0.mlp.down_proj.lora_B.weight": torch.full((4, 2), 6.0),
+    }
+    w_snap = save_sampler_export(
+        Path(root),
+        "snap",
+        _ShardedSamplerMembers(tensors_v1),
+        0,
+        _SHARD_RUN,
+        TARGETS,
+        tenant_digest=None,
+        lora_dropout=0.0,
+    )
+    if rank == 0:
+        commit_adapter_dir(Path(root), "snap", w_snap, overwrite=False)
+    if zstd_available():
+        enc = BpxzShardEncoder(enabled=True, min_bytes=0, keyframe_interval=4)
+        w1 = save_sampler_export(
+            Path(root),
+            "inf1",
+            _ShardedSamplerMembers(tensors_v1),
+            0,
+            _SHARD_RUN,
+            TARGETS,
+            tenant_digest=None,
+            lora_dropout=0.0,
+            bpxz_encoder=enc,
+            force_keyframe=True,
+        )
+        w2 = save_sampler_export(
+            Path(root),
+            "inf2",
+            _ShardedSamplerMembers(tensors_v1),
+            0,
+            _SHARD_RUN,
+            TARGETS,
+            tenant_digest=None,
+            lora_dropout=0.0,
+            bpxz_encoder=enc,
+            force_keyframe=False,
+        )
+        if rank == 0:
+            commit_adapter_dir(Path(root), "inf1", w1, overwrite=False)
+            commit_adapter_dir(Path(root), "inf2", w2, overwrite=False)
+    dist.destroy_process_group()
+
+
+def test_sharded_multi_rank_sampler_export_round_trips_and_writes_bpxz_shards(tmp_path):
+    from miles.backends.training_utils.checkpoint.adapter.readers import MilesAdapterDirReader
+    from miles.utils.lora.bpxz import zstd_available
+
+    run_multiprocess(partial(_run_sharded_sampler_export, root=str(tmp_path)))
+    snap_dir = resolve_adapter_dir(tmp_path, "snap", tenant=None).path
+    shards = sorted(p.name for p in snap_dir.glob("adapter_model-*.safetensors"))
+    assert shards == ["adapter_model-00000.safetensors", "adapter_model-00001.safetensors"]
+    reader = MilesAdapterDirReader(snap_dir, TARGETS)
+    weights = reader.read_weights()
+    assert set(weights) == {
+        "model.layers.0.self_attn.k_proj.lora_A",
+        "model.layers.0.self_attn.k_proj.lora_B",
+        "model.layers.0.self_attn.q_proj.lora_B",
+        "model.layers.0.self_attn.o_proj.lora_A",
+        "model.layers.0.self_attn.o_proj.lora_B",
+        "model.layers.0.mlp.down_proj.lora_A",
+        "model.layers.0.mlp.down_proj.lora_B",
+    }
+    assert torch.equal(weights["model.layers.0.mlp.down_proj.lora_B"], torch.full((4, 2), 6.0, dtype=torch.bfloat16))
+    if zstd_available():
+        inf2_dir = resolve_adapter_dir(tmp_path, "inf2", tenant=None).path
+        bpxz_shards = sorted(p.name for p in inf2_dir.glob("adapter_model-*.safetensors.bpxz"))
+        assert bpxz_shards == ["adapter_model-00000.safetensors.bpxz", "adapter_model-00001.safetensors.bpxz"]

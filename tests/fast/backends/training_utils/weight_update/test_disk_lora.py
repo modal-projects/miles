@@ -530,3 +530,35 @@ def test_skipped_optimizer_step_does_not_overwrite_existing_bpxz_version(tmp_pat
         protocol.finalize(1)
     assert open(v1_bpxz, "rb").read() == orig_bytes
     assert not os.path.exists(os.path.join(v1_dir, "adapter_model-00000.safetensors"))
+
+
+def test_gather_pp_mode_shards_across_all_world_ranks(tmp_path):
+    engine = _FakeEngine()
+    args = _make_args(tmp_path)
+    protocols = [UpdateWeightFromDiskLora(args) for _ in _STAGES]
+    for rank, protocol in enumerate(protocols):
+        with _as_rank(rank, "run-g"):
+            protocol.connect(
+                [engine],
+                None,
+                None,
+                ["cell-0"],
+                SimpleNamespace(pp=SimpleNamespace(rank=_STAGES[rank])),
+                WeightUpdatePlacement(gather_pp=True),
+                "lora",
+            )
+    all_names = [n for names in _STAGE_TENSORS.values() for n in names]
+    for rank, protocol in enumerate(protocols):
+        protocol.begin_sync(1, None)
+        with _as_rank(rank, "run-g"):
+            protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", torch.ones((4, 2))) for name in all_names])
+    for rank in (*range(1, len(protocols)), 0):
+        with _as_rank(rank, "run-g"):
+            protocols[rank].finalize(1)
+    vdir = _version_dir(tmp_path, 1, "run-g")
+    loaded = {}
+    for rank in range(len(protocols)):
+        shard = os.path.join(vdir, f"adapter_model-{rank:05d}.safetensors")
+        assert os.path.exists(shard), f"rank {rank} should own a balanced share of tensors"
+        loaded.update(safetensors.torch.load_file(shard))
+    assert set(loaded) == set(all_names)

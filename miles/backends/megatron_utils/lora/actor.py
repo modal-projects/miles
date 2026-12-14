@@ -94,6 +94,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             # load_state lands in the slot create_model claimed; it is claimed again at the source's alpha
             lora_model.unload_slot(self.adapter_slots, self.slot_optimizers.pop(slot))
         self.__dict__.setdefault("_bpxz_encoders", {}).pop(slot, None)
+        self.__dict__.setdefault("_bpxz_sync_counts", {}).pop(slot, None)
         self.slot_optimizers[slot] = lora_model.load_slot(self.args, self.model, self.adapter_slots, slot, rank, alpha)
         if source is not None:
             lora_checkpoint.load_slot(
@@ -156,6 +157,13 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
         assert parametrization.lora_rank == self.adapter_slots.lora_rank(
             slot
         ), "the gateway and the slot disagree on rank"
+        bpxz_encoder = self._get_bpxz_encoder(slot) if inflight else None
+        force_keyframe = False
+        if bpxz_encoder is not None:
+            sync_counts = self.__dict__.setdefault("_bpxz_sync_counts", {})
+            count = sync_counts.get(slot, 0)
+            force_keyframe = (count % bpxz_encoder.keyframe_interval) == 0
+            sync_counts[slot] = count + 1
         return save_sampler_export(
             root=Path(root),
             name=name,
@@ -165,7 +173,8 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             targets=self.adapter_slots.targets,
             tenant_digest=tenant_digest,
             lora_dropout=self.args.lora_dropout,
-            bpxz_encoder=self._get_bpxz_encoder(slot) if inflight else None,
+            bpxz_encoder=bpxz_encoder,
+            force_keyframe=force_keyframe,
         )
 
     @rpc(concurrency_group="commit_export")
@@ -206,6 +215,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
     @with_logs
     def unload_slot(self, slot: int) -> dict | None:
         self.__dict__.setdefault("_bpxz_encoders", {}).pop(slot, None)
+        self.__dict__.setdefault("_bpxz_sync_counts", {}).pop(slot, None)
         slot_optimizer = self.slot_optimizers.pop(slot)
         lora_model.unload_slot(self.adapter_slots, slot_optimizer)
         return None

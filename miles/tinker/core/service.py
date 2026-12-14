@@ -547,7 +547,7 @@ class TinkerService:
         if is_inflight:
             inflight = record.inflight
             inflight.latest_save += 1
-            if not (written.path / "adapter_model.safetensors.bpxz").is_file():
+            if not any(written.path.glob("*.safetensors.bpxz")):
                 inflight.keyframe_saves.add(inflight.latest_save)
             inflight.exports_by_save[inflight.latest_save] = (result["path"], written.commit_id)
             await self._delete_published_inflight_exports(record)

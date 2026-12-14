@@ -25,6 +25,7 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization_conversion
     plan_parametrization_conversion,
 )
 from miles.utils.lora.hf_lora_targets import HfLoraTargets
+from miles.utils.lora.io import write_safetensors_file
 from miles.utils.lora.utils import get_adapter_target_modules, save_adapter_to_disk
 
 
@@ -49,12 +50,19 @@ def has_plain_peft_form(parametrization: AdapterParametrization, targets: HfLora
 
 
 def _expand_shared_lora_a(
-    weights: dict[str, torch.Tensor], parametrization: AdapterParametrization, targets: HfLoraTargets
+    weights: dict[str, torch.Tensor],
+    parametrization: AdapterParametrization,
+    targets: HfLoraTargets,
+    *,
+    partial: bool = False,
 ) -> dict:
     """Each module gets its own A, except that an HF-fused module whose components share A goes back to its name."""
     expanded = dict(weights)
     for group in parametrization.shared_lora_a_groups:
-        shared_a = expanded.pop(f"{group[0]}.lora_A")
+        a_key = f"{group[0]}.lora_A"
+        if partial and a_key not in expanded:
+            continue
+        shared_a = expanded.pop(a_key)
         parent = group[0].rpartition(".")[0]
         unfused = list(group)
         for fused_leaf, leaves in fused_leaves(parent, targets).items():
@@ -139,18 +147,15 @@ def write_peft_adapter(
     save_adapter_to_disk(directory, _adapter_config(parametrization, tensors, lora_dropout), tensors)
 
 
-def write_sampler_adapter(
-    directory: Path,
+def _sampler_tensors_and_hf_names(
     weights: dict[str, torch.Tensor],
     parametrization: AdapterParametrization,
     targets: HfLoraTargets,
     *,
-    lora_dropout: float,
-    bpxz_encoder=None,
-) -> None:
-    """bf16 adapter sglang loads from disk; experts stay stacked 3D. Carries its parametrization, so it reads back."""
+    partial: bool = False,
+) -> tuple[dict[str, torch.Tensor], list[str]]:
     tensors = {}
-    expanded = _expand_shared_lora_a(weights, parametrization, targets)
+    expanded = _expand_shared_lora_a(weights, parametrization, targets, partial=partial)
     packed = _packed_experts(expanded)
     for key, value in expanded.items():
         name = map_hf_keys_to_peft_keys(key)
@@ -161,15 +166,70 @@ def write_sampler_adapter(
         tensors[name] = value.to(torch.bfloat16).contiguous()
     # target_modules name the HF modules the adapter applies to, not sglang's tensor names for them
     hf_names = [map_hf_keys_to_peft_keys(key) for key in expanded]
+    return tensors, hf_names
+
+
+def write_sampler_adapter(
+    directory: Path,
+    weights: dict[str, torch.Tensor],
+    parametrization: AdapterParametrization,
+    targets: HfLoraTargets,
+    *,
+    lora_dropout: float,
+    bpxz_encoder=None,
+    force_keyframe: bool = False,
+) -> None:
+    """bf16 adapter sglang loads from disk; experts stay stacked 3D. Carries its parametrization, so it reads back."""
+    tensors, hf_names = _sampler_tensors_and_hf_names(weights, parametrization, targets)
     config = _adapter_config(parametrization, hf_names, lora_dropout)
     if bpxz_encoder is not None and bpxz_encoder.enabled:
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
         (out / "adapter_config.json").write_text(json.dumps(config, indent=2))
-        bpxz_encoder.write_shard(out, out.name, "adapter_model.safetensors", tensors)
+        bpxz_encoder.write_shard(
+            out, out.name, "adapter_model.safetensors", tensors, force_keyframe=force_keyframe
+        )
     else:
         save_adapter_to_disk(directory, config, tensors)
     write_parametrization(Path(directory), parametrization)
+
+
+def write_sampler_adapter_shard(
+    directory: Path,
+    weights: dict[str, torch.Tensor],
+    parametrization: AdapterParametrization,
+    targets: HfLoraTargets,
+    *,
+    shard_filename: str,
+    bpxz_encoder=None,
+    force_keyframe: bool = False,
+) -> list[str]:
+    """Write one rank's byte-balanced shard of a sampler export and return its HF tensor names."""
+    if not weights:
+        return []
+    tensors, hf_names = _sampler_tensors_and_hf_names(weights, parametrization, targets, partial=True)
+    out = Path(directory)
+    out.mkdir(parents=True, exist_ok=True)
+    if bpxz_encoder is not None and bpxz_encoder.enabled:
+        bpxz_encoder.write_shard(out, out.name, shard_filename, tensors, mode=0o644, force_keyframe=force_keyframe)
+    else:
+        write_safetensors_file(out / shard_filename, tensors, mode=0o644)
+    return hf_names
+
+
+def write_sampler_adapter_metadata(
+    directory: Path,
+    hf_names: Sequence[str],
+    parametrization: AdapterParametrization,
+    *,
+    lora_dropout: float,
+) -> None:
+    """Write ``adapter_config.json`` and parametrization metadata for a sharded sampler export."""
+    out = Path(directory)
+    out.mkdir(parents=True, exist_ok=True)
+    config = _adapter_config(parametrization, hf_names, lora_dropout)
+    (out / "adapter_config.json").write_text(json.dumps(config, indent=2))
+    write_parametrization(out, parametrization)
 
 
 def write_external_adapter(

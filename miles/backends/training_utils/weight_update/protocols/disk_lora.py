@@ -83,15 +83,17 @@ class UpdateWeightFromDiskLora(WeightTransferProtocol):
         placement: WeightUpdatePlacement,
         selector: str,
     ) -> None:
-        assert not placement.gather_pp, "disk-lora writes each pipeline stage's adapter tensors where they are"
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         self.is_sender = True
         if self._run_tag is None:
-            pp_ranks = [None] * dist.get_world_size()
-            dist.all_gather_object(pp_ranks, parallel_state.pp.rank, group=get_gloo_group())
-            stage = [rank for rank, pp_rank in enumerate(pp_ranks) if pp_rank == parallel_state.pp.rank]
-            self._stage_index, self._stage_ranks = stage.index(dist.get_rank()), len(stage)
+            if placement.gather_pp:
+                self._stage_index, self._stage_ranks = dist.get_rank(), dist.get_world_size()
+            else:
+                pp_ranks = [None] * dist.get_world_size()
+                dist.all_gather_object(pp_ranks, parallel_state.pp.rank, group=get_gloo_group())
+                stage = [rank for rank, pp_rank in enumerate(pp_ranks) if pp_rank == parallel_state.pp.rank]
+                self._stage_index, self._stage_ranks = stage.index(dist.get_rank()), len(stage)
             tag = [time.strftime("%Y%m%d-%H%M%S")]
             dist.broadcast_object_list(tag, src=0, group=get_gloo_group())
             self._run_tag = tag[0]
@@ -138,16 +140,21 @@ class UpdateWeightFromDiskLora(WeightTransferProtocol):
         # Force scheduled keyframes on the same sync across all ranks so pruning never drops a base shard.
         scheduled_keyframe = (self._sync_count % self._keyframe_interval) == 0
         if scheduled_keyframe:
-            self._bpxz._steps_since_keyframe = self._keyframe_interval
             self._keyframe_version = weight_version
             self._window_has_deltas = False
         self._sync_count += 1
-        # Write directly from the pinned staging slab (plain keyframe or .bpxz byte-plane XOR delta).
+        # Write directly from the pinned staging slab (plain keyframe or .bpxz byte-plane delta).
         if tensors:
             basename = f"adapter_model-{dist.get_rank():05d}.safetensors"
             if self._bpxz.enabled:
                 _, is_kf = self._bpxz.write_shard(
-                    version_dir, version_name, basename, tensors, mode=0o644, write_fn=write_safetensors_file
+                    version_dir,
+                    version_name,
+                    basename,
+                    tensors,
+                    mode=0o644,
+                    write_fn=write_safetensors_file,
+                    force_keyframe=scheduled_keyframe,
                 )
                 if not is_kf:
                     self._window_has_deltas = True

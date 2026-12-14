@@ -80,8 +80,8 @@ class PinnedStagingBuffer:
         self._needs_cuda_sync = False
 
     def stage(self, tensor: torch.Tensor) -> torch.Tensor:
-        if not tensor.is_cuda:
-            return tensor.detach().clone()
+        if not getattr(tensor, "is_cuda", False):
+            return tensor.detach().clone() if hasattr(tensor, "detach") else tensor.cpu()
         src = tensor.detach()
         if hasattr(src, "is_contiguous") and not src.is_contiguous():
             src = src.contiguous()
