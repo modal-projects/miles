@@ -380,17 +380,17 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
 
 
 def _compact_tile_mask(mat: Tensor) -> tuple[Tensor, Tensor]:
-    """``[R, C]`` bool -> (ascending column ids per row ``[R, maxc]`` int32, counts ``[R]`` int32)."""
+    """``[R, C]`` bool -> (ascending column ids per row ``[R, C]`` int32, counts ``[R]`` int32)."""
     cnt = mat.sum(dim=1).to(torch.int32)
-    maxc = max(int(cnt.max().item()), 1)
+    # kernels read only the first cnt ids of a row, so keeping all C columns saves a host read of max(cnt)
     order = torch.argsort((~mat).to(torch.int8), dim=1, stable=True)
-    return order[:, :maxc].contiguous().to(torch.int32), cnt
+    return order.to(torch.int32), cnt
 
 
 def build_tile_index(
     sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int, block_size: int
 ) -> tuple[Tensor, Tensor]:
-    """``[T, NB]`` block flags -> (``klist`` [NQT, maxc] int32, ``kcnt`` [NQT] int32).
+    """``[T, NB]`` block flags -> (``klist`` [NQT, NKT] int32, ``kcnt`` [NQT] int32).
 
     ``klist[i]`` lists, ascending, the key tiles that at least one query in query-tile
     ``i`` selected. Per-query exactness still comes from the in-kernel mask; this only
