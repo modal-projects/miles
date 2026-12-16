@@ -80,6 +80,8 @@ def get_qwen3_8_next_mm_model_provider(
     from miles_plugins.models.qwen3_5.model import build_mm_model
     from miles_plugins.models.qwen3_8_next.qwen3_8_next import get_qwen3_8_next_spec
 
+    if args.backend.context_parallel_size > 1:
+        raise ValueError("the sparse attention indexer rotates by packed token, so mRoPE needs context parallel 1")
     model = build_mm_model(get_qwen3_8_next_spec, pre_process, post_process, vp_stage, args=args)
     _install_ple_context_hooks(model)
     return model

@@ -8,6 +8,7 @@ import math
 
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
+from megatron.core.fusions.fused_mrope import mrope_freqs_to_rotary_emb
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import Tensor
@@ -44,7 +45,7 @@ def apply_indexer_rope(x: Tensor, rotary_pos_emb: Tensor, positions: Tensor) -> 
     """Neox RoPE on the leading ``rotary_dim`` dims of ``x`` ``[T, heads, head_dim]``.
 
     ``rotary_pos_emb`` is Megatron's non-interleaved ``[max_pos, 1, 1, rotary_dim]`` fp32
-    table, ``cat(freqs, freqs)``. Mirrors sglang's eager ``apply_rotary_emb``: cos/sin
+    table, ``cat(freqs, freqs)``, or under mRoPE one such row per packed token. Mirrors sglang's eager ``apply_rotary_emb``: cos/sin
     rounded to ``x.dtype`` first, then per-op rounding.
     """
     freqs = rotary_pos_emb.flatten(1)
@@ -64,9 +65,6 @@ def mrope_rotary_rows(rotary_pos_emb: Tensor, config: TransformerConfig) -> Tens
     Under RoPE fusion it arrives as raw ``[3, 1, tokens, rotary_dim / 2]`` per-axis frequencies.
     """
     if rotary_pos_emb.shape[0] == 3 and rotary_pos_emb.shape[-1] == sum(config.mrope_section):
-        # Deferred: the fused mRoPE module imports Triton.
-        from megatron.core.fusions.fused_mrope import mrope_freqs_to_rotary_emb
-
         return mrope_freqs_to_rotary_emb(
             rotary_pos_emb, config.mrope_section, interleaved_mrope=config.mrope_interleaved
         )

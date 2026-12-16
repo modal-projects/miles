@@ -147,25 +147,25 @@ def build_mm_model(
 
     if not args.multimodal_token_space_processing:
         raise ValueError(
-            "the Qwen3.5 multimodal model takes its mRoPE positions from SGLang's token-space processor; "
+            "this multimodal model takes its mRoPE positions from SGLang's token-space processor; "
             "set --multimodal-token-space-processing"
         )
     if args.qkv_format != "thd" or args.allgather_cp:
         raise ValueError(
-            "the Qwen3.5 multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
+            "this multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
         )
     if args.megatron_to_hf_mode != "raw":
         raise ValueError(
-            "the Qwen3.5 multimodal model takes its media row placement and mRoPE positions from the trainer, "
+            "this multimodal model takes its media row placement and mRoPE positions from the trainer, "
             "which builds them under --megatron-to-hf-mode raw only"
         )
     backend = args.backend
     if backend.mtp_num_layers:
-        raise ValueError("the Qwen3.5 multimodal model is built without MTP layers")
+        raise ValueError("this multimodal model is built without MTP layers")
     if backend.overlap_moe_expert_parallel_comm:
-        raise ValueError("the Qwen3.5 multimodal model merges media in forward, which the 1F1B schedule plan skips")
+        raise ValueError("this multimodal model merges media in forward, which the 1F1B schedule plan skips")
     if backend.fp8_param_gather:
-        raise ValueError("the Qwen3.5 multimodal model does not support --fp8-param-gather")
+        raise ValueError("this multimodal model does not support --fp8-param-gather")
 
     config = core_transformer_config_from_args(backend)
     rope_parameters = load_hf_config(args.hf_checkpoint).text_config.rope_parameters
