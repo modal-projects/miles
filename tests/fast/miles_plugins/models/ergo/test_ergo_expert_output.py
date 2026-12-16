@@ -311,6 +311,21 @@ def test_the_expert_norm_keeps_the_bf16_rows_for_backward_not_their_fp32_copy(sp
     assert not keeps_fp32_rows
 
 
+@pytest.mark.parametrize("chunk", [128, 200])
+def test_the_expert_norm_upcasts_one_chunk_of_an_experts_rows_at_a_time(monkeypatch, chunk) -> None:
+    split = [0, 300, 1, 700, 0, 500, 47, 500]
+    with _Upcasts() as upcasts:
+        expected, _ = _run_norm(split, _norm_reference)
+    assert max(upcasts.rows) == max(split), "autograd through rows.float() upcasts an expert's rows at once"
+    monkeypatch.setattr(ops, "NORM_CHUNK_ROWS", chunk)
+    with _Upcasts() as upcasts:
+        actual, _ = _run_norm(split, _norm)
+    assert max(upcasts.rows) == max(end - start for rows in split for start, end in ops._row_chunks(rows, chunk))
+    _assert_bitwise(("output", "rows grad"), actual[:2], expected[:2])
+    # summed over rows chunk by chunk rather than at once
+    torch.testing.assert_close(actual[2], expected[2], rtol=1e-5, atol=1e-4, msg="weight grad differs")
+
+
 class _Send(torch.autograd.Function):
     """An all-to-all that copies and saves nothing, as Megatron's _AllToAll does across ranks."""
 
