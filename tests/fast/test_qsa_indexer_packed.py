@@ -158,3 +158,66 @@ def test_selection_equals_single_sequence_runs(lens):
                     f"sequence {i} row {row}: packed selection {sorted(got_set)} "
                     f"!= single-sequence {sorted(want_set)}"
                 )
+
+
+@pytest.mark.parametrize("raw_freqs", [False, True])
+def test_mrope_selection_equals_single_sequence_runs(raw_freqs):
+    """Under mRoPE every packed token has its own rotary row: a sequence must select as it does alone."""
+    if not torch.cuda.is_available():
+        pytest.skip("indexer projection needs a CUDA device (TELinear)")
+
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer
+
+    hidden, lens = 64, [37, 13, 22]
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=hidden,
+        num_attention_heads=4,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        mrope_section=[2, 1, 1],
+        mrope_interleaved=True,
+    )
+    config.qwen3_8_next_indexer_n_heads = 2
+    config.qwen3_8_next_indexer_kv_heads = 1
+    config.qwen3_8_next_indexer_head_dim = 32
+    config.qwen3_8_next_indexer_budget = 16
+    config.qwen3_8_next_indexer_compress_ratio = RATIO
+
+    indexer = Qwen38NextQSAIndexer(config, layer_number=1).cuda()
+    cu = torch.tensor([0, *lens]).cumsum(0).to(torch.int32).cuda()
+    total = int(cu[-1])
+    positions = _packed_positions(cu.cpu(), total).cuda()
+    torch.manual_seed(0)
+    hidden_states = torch.randn(total, hidden, device="cuda", dtype=torch.bfloat16)
+    # Image-like positions: the three axes disagree, and nothing ties a token's row to its text position.
+    inv_freq = 1.0 / (1e7 ** (torch.arange(0, 8, 2, dtype=torch.float32, device="cuda") / 8))
+    axis_positions = torch.randint(0, 64, (3, 1, total), device="cuda").float()
+    raw = axis_positions[..., None] * inv_freq
+
+    def rotary(lo: int, hi: int) -> torch.Tensor:
+        freqs = raw[:, :, lo:hi]
+        if raw_freqs:
+            return freqs.contiguous()
+        merged = freqs[0].clone()
+        merged[..., 1:3:3] = freqs[1][..., 1:3:3]
+        merged[..., 2:3:3] = freqs[2][..., 2:3:3]
+        return torch.cat((merged, merged), dim=-1)[..., None, :].transpose(0, 1).contiguous()
+
+    with torch.no_grad():
+        packed = indexer(hidden_states, positions, rotary(0, total), cu_seqlens=cu)
+        for i, length in enumerate(lens):
+            lo = int(cu[i])
+            alone = indexer(
+                hidden_states[lo : lo + length].contiguous(),
+                positions[lo : lo + length].contiguous(),
+                rotary(lo, lo + length),
+                cu_seqlens=torch.tensor([0, length], dtype=torch.int32, device="cuda"),
+            )
+            shifted = torch.where(alone >= 0, alone + lo, alone)
+            for row in range(length):
+                got = {int(t) for t in packed[lo + row].tolist() if t >= 0}
+                want = {int(t) for t in shifted[row].tolist() if t >= 0}
+                assert got == want, f"sequence {i} row {row}: packed {sorted(got)} != alone {sorted(want)}"

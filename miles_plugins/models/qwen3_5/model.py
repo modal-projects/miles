@@ -136,6 +136,13 @@ def qwen3_5_mm_model_provider(
     conversion and weight sync are the text model's; the tower is loaded from the HF checkpoint by
     ``mm_towers`` and never trained; every weight sync re-sends it from the checkpoint.
     """
+    return build_mm_model(get_qwen3_5_spec, pre_process, post_process, vp_stage, args=args)
+
+
+def build_mm_model(
+    get_spec, pre_process: bool, post_process: bool, vp_stage: int | None, *, args: "TrainerConfig"
+) -> GPTModel:
+    """A text model built from ``get_spec`` with mRoPE positions and the frozen Qwen3.5 vision tower."""
     from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_setup, wire_mm_towers
 
     if not args.multimodal_token_space_processing:
@@ -167,7 +174,7 @@ def qwen3_5_mm_model_provider(
     check_multimodal_setup(config, args.sglang)
     model = GPTModel(
         config=config,
-        transformer_layer_spec=get_qwen3_5_spec(args, config, vp_stage),
+        transformer_layer_spec=get_spec(args, config, vp_stage),
         vocab_size=backend.padded_vocab_size,
         max_sequence_length=backend.max_position_embeddings,
         pre_process=pre_process,

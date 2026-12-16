@@ -58,6 +58,21 @@ def apply_indexer_rope(x: Tensor, rotary_pos_emb: Tensor, positions: Tensor) -> 
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, x[..., 2 * half :]], dim=-1)
 
 
+def mrope_rotary_rows(rotary_pos_emb: Tensor, config: TransformerConfig) -> Tensor:
+    """Megatron's mRoPE as ``[tokens, 1, 1, rotary_dim]``, one row per packed token.
+
+    Under RoPE fusion it arrives as raw ``[3, 1, tokens, rotary_dim / 2]`` per-axis frequencies.
+    """
+    if rotary_pos_emb.shape[0] == 3 and rotary_pos_emb.shape[-1] == sum(config.mrope_section):
+        # Deferred: the fused mRoPE module imports Triton.
+        from megatron.core.fusions.fused_mrope import mrope_freqs_to_rotary_emb
+
+        return mrope_freqs_to_rotary_emb(
+            rotary_pos_emb, config.mrope_section, interleaved_mrope=config.mrope_interleaved
+        )
+    return rotary_pos_emb
+
+
 def block_causal_mask(query_positions: Tensor, num_blocks: int, compress_ratio: int) -> Tensor:
     """``[T, num_blocks]`` bool: which compressed blocks a query may attend to."""
     blocks = torch.arange(num_blocks, device=query_positions.device)
@@ -141,6 +156,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         self.compress_ratio = config.qwen3_8_next_indexer_compress_ratio
         self.block_topk = self.token_topk // self.compress_ratio
         self.norm_eps = config.layernorm_epsilon
+        self.mrope = config.mrope_section is not None
 
         self.index_qk_proj = TELinear(
             config.hidden_size,
@@ -187,6 +203,12 @@ class Qwen38NextQSAIndexer(MegatronModule):
             block_local = layout.block_local
         # sglang rotates a compressed key at the position of its block's first token
         block_positions = block_local * self.compress_ratio
+        if self.mrope:
+            # mRoPE has a row per packed token, not per position: index it by token, as sglang and HF do.
+            rotary_pos_emb = mrope_rotary_rows(rotary_pos_emb, self.config)
+            positions = torch.arange(q.shape[0], device=positions.device)
+            if layout is not None:
+                block_positions = layout.block_first_token
         q = apply_indexer_rope(q, rotary_pos_emb, positions)
         block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_positions).squeeze(1)
         return q, block_k
