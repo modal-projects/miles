@@ -69,10 +69,15 @@ def packed_positions(cu_seqlens: Tensor, total: int) -> Tensor:
     """Positions restarting at 0 for each sequence in a packed batch."""
     idx = torch.arange(total, device=cu_seqlens.device)
     starts = cu_seqlens[:-1].long()
-    seg = torch.zeros(total, dtype=torch.long, device=cu_seqlens.device)
-    seg[starts[1:]] = 1
-    seg = seg.cumsum(0)
+    seg = torch.zeros(total, dtype=torch.long, device=cu_seqlens.device).index_fill_(0, starts[1:], 1).cumsum(0)
     return idx - starts[seg]
+
+
+def packed_num_blocks(cu_seqlens_host, compress_ratio: int) -> int:
+    """``PackedBlockLayout.num_blocks`` from a host copy of the boundaries."""
+    return sum(
+        -(-(hi - lo) // compress_ratio) for lo, hi in zip(cu_seqlens_host[:-1], cu_seqlens_host[1:], strict=True)
+    )
 
 
 class PackedBlockLayout:
@@ -82,20 +87,18 @@ class PackedBlockLayout:
     must start at its own first token.
     """
 
-    def __init__(self, cu_seqlens: Tensor, positions: Tensor, compress_ratio: int):
+    def __init__(self, cu_seqlens: Tensor, positions: Tensor, compress_ratio: int, num_blocks: int | None = None):
         device = positions.device
         cu = cu_seqlens.to(device=device, dtype=torch.long)
         lengths = cu[1:] - cu[:-1]
         blocks_per_seq = -(-lengths // compress_ratio)
-        self.num_blocks = int(blocks_per_seq.sum())
+        self.num_blocks = int(blocks_per_seq.sum()) if num_blocks is None else num_blocks
 
         seq_block_start = torch.cat([blocks_per_seq.new_zeros(1), blocks_per_seq.cumsum(0)[:-1]])
         seq_token_start = cu[:-1]
 
         total = positions.numel()
-        seg = torch.zeros(total, dtype=torch.long, device=device)
-        seg[seq_token_start[1:]] = 1
-        seg = seg.cumsum(0)
+        seg = torch.zeros(total, dtype=torch.long, device=device).index_fill_(0, seq_token_start[1:], 1).cumsum(0)
 
         # per token
         self.token_seq = seg
@@ -103,7 +106,9 @@ class PackedBlockLayout:
         self.token_block_start = seq_block_start[seg]
         self.token_start = seq_token_start[seg]
         # per block
-        self.block_seq = torch.repeat_interleave(torch.arange(blocks_per_seq.numel(), device=device), blocks_per_seq)
+        self.block_seq = torch.repeat_interleave(
+            torch.arange(blocks_per_seq.numel(), device=device), blocks_per_seq, output_size=self.num_blocks
+        )
         self.block_local = torch.arange(self.num_blocks, device=device) - seq_block_start[self.block_seq]
         self.block_first_token = seq_token_start[self.block_seq] + self.block_local * compress_ratio
         self.block_last_token = torch.minimum(self.block_first_token + compress_ratio, cu[1:][self.block_seq]) - 1
@@ -213,6 +218,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         positions: Tensor,
         rotary_pos_emb: Tensor,
         cu_seqlens: Tensor | None = None,
+        num_blocks: int | None = None,
     ) -> Tensor:
         """``[T, hidden] -> [T, token_topk]`` int32 token indices, ``-1`` where unused.
 
@@ -222,7 +228,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         """
         layout = None
         if cu_seqlens is not None and cu_seqlens.numel() > 2:
-            layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
+            layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio, num_blocks=num_blocks)
 
         q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout)
         logits = self.score_blocks(q, block_k, positions, layout=layout)
