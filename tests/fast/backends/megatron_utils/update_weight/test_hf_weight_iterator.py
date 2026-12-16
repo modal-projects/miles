@@ -25,8 +25,15 @@ class TestInklingMultimodalTowers:
             ),
             (CustomFunctionConfig(path="miles_plugins.models.inkling.model.inkling_model_provider"), True, []),
             (None, True, []),
+            (
+                CustomFunctionConfig(
+                    path="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"
+                ),
+                True,
+                ["audio.weight", "visual.weight"],
+            ),
         ],
-        ids=["multimodal", "non-materializing-rank", "text", "no-provider"],
+        ids=["multimodal", "non-materializing-rank", "text", "no-provider", "qwen3-8-next-multimodal"],
     )
     def test_only_materializing_multimodal_provider_emits_frozen_tower_weights(
         self,

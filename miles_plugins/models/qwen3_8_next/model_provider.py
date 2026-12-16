@@ -67,3 +67,21 @@ def get_qwen3_8_next_model_provider(
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
     return model
+
+
+def get_qwen3_8_next_mm_model_provider(
+    pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None, *, args: "TrainerConfig"
+) -> GPTModel:
+    """Multimodal provider: the Qwen3.8-Next text model with mRoPE, the PLE hooks and the frozen vision tower.
+
+    Launch with ``--multimodal-token-space-processing``, as ``qwen3_5_mm_model_provider``. The checkpoint's
+    tower has the Qwen3.5 layout. PLE hashes the expanded placeholder ids, as the HF model does.
+    """
+    from miles_plugins.models.qwen3_5.model import build_mm_model
+    from miles_plugins.models.qwen3_8_next.qwen3_8_next import get_qwen3_8_next_spec
+
+    if args.backend.context_parallel_size > 1:
+        raise ValueError("the sparse attention indexer rotates by packed token, so mRoPE needs context parallel 1")
+    model = build_mm_model(get_qwen3_8_next_spec, pre_process, post_process, vp_stage, args=args)
+    _install_ple_context_hooks(model)
+    return model
