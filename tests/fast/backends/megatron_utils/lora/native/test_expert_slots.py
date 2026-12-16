@@ -77,11 +77,16 @@ def test_expert_major_forward_and_gradients_match_per_token_reference(monkeypatc
         expected.append((6 / (slot + 1)) * delta)
     reference = torch.stack(expected) if expected else actual.new_empty(actual.shape)
     torch.testing.assert_close(actual, reference)
-    actual.sum().backward()
-    for single in adapter.adapters:
+    if sum(counts):
+        actual.sum().backward()
+    for slot, single in enumerate(adapter.adapters):
         for name, parameter in single.named_parameters():
-            assert parameter.grad is not None
-            rank = adapter.lora_ranks_by_slot[list(adapter.adapters).index(single)]
+            if counts[slot]:
+                assert parameter.grad is not None
+            else:
+                # an empty slot skips its per-expert GEMMs
+                assert parameter.grad is None or not parameter.grad.any()
+            rank = adapter.lora_ranks_by_slot[slot]
             padded = parameter[..., rank:, :] if name.endswith("_A") else parameter[..., rank:]
             assert torch.count_nonzero(padded) == 0
 
