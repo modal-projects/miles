@@ -637,7 +637,8 @@ def _install_cutedsl_expert_lora(
         skip_reason = f"branches={fc1_adapter.adapters[0].branches}"
     elif fc1_adapter.context.lora.dropout:
         skip_reason = "dropout>0"
-    elif fc1_adapter.context.lora.rank not in (32, 64):
+    elif fc1_adapter.context.lora.rank != 32:
+        # The fused gate/up FC1 kernels support rank 32 only.
         skip_reason = f"rank={fc1_adapter.context.lora.rank}"
     elif fc1.weight0.dtype != torch.bfloat16:
         skip_reason = f"dtype={fc1.weight0.dtype}"
@@ -755,6 +756,11 @@ def _install_cutedsl_expert_lora(
 # ---------------------------------------------------------------------------
 
 
+def _fused_gate_up(rank: int, branch_widths: tuple[int, ...], out_perm: torch.Tensor | None) -> bool:
+    """The fused gate/up kernels support rank 32 only; other ranks take the chunked path."""
+    return rank == 32 and len(branch_widths) == 2 and out_perm is None and branch_widths[0] == branch_widths[1]
+
+
 class _CuTeDenseAdd(torch.autograd.Function):
     """Fused multi-slot dense LoRA adding directly IN-PLACE into base `out` via CuTeDSL SM100.
 
@@ -830,7 +836,7 @@ class _CuTeDenseAdd(torch.autograd.Function):
                 scales=scales,
             )
             ctx.save_for_backward(x_rows, z, a_cat, b_cat, scales)
-        elif num_branches == 2 and out_perm is None and branch_widths[0] == branch_widths[1]:
+        elif _fused_gate_up(R, branch_widths, out_perm):
             # Shared-expert FC1 (gate + up): ONE single split_gate_up ExpandAdd launch!
             b_cat = torch.stack(
                 [
@@ -925,7 +931,7 @@ class _CuTeDenseAdd(torch.autograd.Function):
             cute_tile_expand_add_(dz, a_cat.view(S * R, K), dx, table, k=R, w_major="MN", scales=None)
             dA_list = [dA[s, 0].contiguous() for s in range(S)]
             dB_list = [dB[s, 0].contiguous() for s in range(S)]
-        elif num_branches == 2 and out_perm is None and branch_widths[0] == branch_widths[1]:
+        elif _fused_gate_up(R, branch_widths, out_perm):
             inter = branch_widths[0]
             b_g = b_saved[:, :inter, :].contiguous()
             b_u = b_saved[:, inter:, :].contiguous()
