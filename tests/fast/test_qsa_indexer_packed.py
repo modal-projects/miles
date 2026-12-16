@@ -221,3 +221,75 @@ def test_mrope_selection_equals_single_sequence_runs(raw_freqs):
                 got = {int(t) for t in packed[lo + row].tolist() if t >= 0}
                 want = {int(t) for t in shifted[row].tolist() if t >= 0}
                 assert got == want, f"sequence {i} row {row}: packed {sorted(got)} != alone {sorted(want)}"
+
+
+@pytest.mark.parametrize("raw_freqs", [False, True])
+def test_mrope_projection_matches_the_hf_rotation(raw_freqs):
+    """HF rotates a query by its own T/H/W position and a compressed key by its block's first token's."""
+    if not torch.cuda.is_available():
+        pytest.skip("indexer projection needs a CUDA device (TELinear)")
+
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import Qwen38NextQSAIndexer
+
+    hidden, head_dim, rotary_dim, section = 64, 128, 64, [11, 11, 10]
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=hidden,
+        num_attention_heads=4,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        mrope_section=section,
+        mrope_interleaved=True,
+    )
+    config.qwen3_8_next_indexer_n_heads = 2
+    config.qwen3_8_next_indexer_kv_heads = 1
+    config.qwen3_8_next_indexer_head_dim = head_dim
+    config.qwen3_8_next_indexer_budget = 16
+    config.qwen3_8_next_indexer_compress_ratio = RATIO
+    indexer = Qwen38NextQSAIndexer(config, layer_number=1).cuda()
+
+    # Three text tokens, a 5x7 image grid at one T, then text that resumes past the grid.
+    grid_h, grid_w = torch.meshgrid(torch.arange(3, 8), torch.arange(3, 10), indexing="ij")
+    text_before, text_after = torch.arange(3), torch.arange(10, 16)
+    position_ids = torch.stack(
+        [
+            torch.cat([text_before, torch.full((35,), 3), text_after]),
+            torch.cat([text_before, grid_h.flatten(), text_after]),
+            torch.cat([text_before, grid_w.flatten(), text_after]),
+        ]
+    )[:, None, :].cuda()
+    total = position_ids.shape[-1]
+
+    mrope = MultimodalRotaryEmbedding(
+        kv_channels=rotary_dim, rotary_percent=1.0, rotary_base=1e7, interleaved_mrope=True
+    )
+    rows = mrope(position_ids, section, return_raw_freqs=raw_freqs)
+
+    inv_freq = 1.0 / (1e7 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float, device="cuda") / rotary_dim))
+    freqs = position_ids[..., None].float() * inv_freq
+    merged = freqs[0].clone()
+    for axis, offset in ((1, 1), (2, 2)):
+        channels = slice(offset, section[axis] * 3, 3)
+        merged[..., channels] = freqs[axis][..., channels]
+    cos, sin = merged[0].cos(), merged[0].sin()
+
+    def hf_rotate(x: torch.Tensor, token_rows: torch.Tensor) -> torch.Tensor:
+        c, s = cos[token_rows][:, None, :].to(x.dtype), sin[token_rows][:, None, :].to(x.dtype)
+        half = rotary_dim // 2
+        x1, x2 = x[..., :half], x[..., half:rotary_dim]
+        return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x[..., rotary_dim:]], dim=-1)
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(total, hidden, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(total, device="cuda")
+    with torch.no_grad():
+        q, block_k = indexer.project_qk(hidden_states, positions, rows)
+        unrotated_q, unrotated_k = indexer.project_qk(hidden_states, positions, torch.zeros_like(rows))
+
+    block_first_token = torch.arange(0, total, RATIO, device="cuda")[: block_k.shape[0]]
+    torch.testing.assert_close(q, hf_rotate(unrotated_q, positions), rtol=0, atol=0)
+    torch.testing.assert_close(block_k, hf_rotate(unrotated_k[:, None, :], block_first_token)[:, 0], rtol=0, atol=0)
+    assert not torch.equal(q, unrotated_q)
