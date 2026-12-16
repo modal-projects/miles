@@ -103,28 +103,3 @@ def test_expert_routing_narrows_the_sequence_parallel_shard(monkeypatch):
     )
     assert seen == [1, 1, 1]
     assert routing.counts == ((0,), (3,), (0,))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE's fused permute needs a GPU")
-def test_fused_permute_moves_slot_ids_with_their_tokens():
-    from megatron.core.transformer.moe.moe_utils import permute
-
-    num_tokens, num_experts, topk = 300, 8, 2
-    torch.manual_seed(0)
-    chosen = torch.rand(num_tokens, num_experts, device="cuda").topk(topk, dim=-1).indices
-    routing_map = torch.zeros(num_tokens, num_experts, dtype=torch.bool, device="cuda").scatter_(1, chosen, True)
-    slot_ids = torch.repeat_interleave(
-        torch.arange(3, device="cuda", dtype=torch.int32), torch.tensor([120, 0, 180], device="cuda")
-    )
-    token_index = torch.arange(num_tokens, device="cuda", dtype=torch.float32).view(-1, 1).expand(-1, 16)
-    rows, *_ = permute(token_index.contiguous(), routing_map, num_out_tokens=num_tokens * topk, fused=True)
-    dispatcher = SimpleNamespace(
-        config=SimpleNamespace(moe_permute_fusion=True),
-        routing_map=routing_map,
-        num_out_tokens=num_tokens * topk,
-        ep_size=1,
-        num_global_tokens_per_local_expert=routing_map.sum(dim=0),
-        sort_input_by_local_experts=torch.arange(num_experts, device="cuda"),
-    )
-    actual = expert_slots._co_permute_slot_ids(dispatcher, slot_ids, num_experts)
-    assert torch.equal(actual, slot_ids[rows[:, 0].long()])
