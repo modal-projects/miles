@@ -1,7 +1,7 @@
 """Ergo's routed experts hand the combine their bf16 rows, and ErgoMoELayer upcasts them after the all-to-all.
 Neither the expert norm nor the fp32 combine keeps or builds an fp32 copy of every routed row, the layer frees the
 dispatch buffers it has consumed, the combine sums each token's rows in a fixed order, and outputs and gradients stay
-bitwise equal to the fp32-copy computation."""
+bitwise equal to the fp32-copy computation (the norm weight's gradient, summed chunk by chunk, stays close)."""
 
 from types import SimpleNamespace
 
@@ -311,7 +311,8 @@ def test_the_expert_norm_keeps_the_bf16_rows_for_backward_not_their_fp32_copy(sp
     assert not keeps_fp32_rows
 
 
-@pytest.mark.parametrize("chunk", [128, 200])
+# at 256 the 300-row expert folds its tail into one chunk longer than the constant
+@pytest.mark.parametrize("chunk", [128, 256])
 def test_the_expert_norm_upcasts_one_chunk_of_an_experts_rows_at_a_time(monkeypatch, chunk) -> None:
     split = [0, 300, 1, 700, 0, 500, 47, 500]
     with _Upcasts() as upcasts:

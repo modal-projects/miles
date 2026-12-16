@@ -111,7 +111,8 @@ class _UpcastRMSNorm(torch.autograd.Function):
         return grad_rows, grad_weight, None
 
 
-# rows per chunk of one expert's norm and of its backward; a long row can send one expert every token
+# rows per chunk of one expert's norm and of its backward; a long row can send one expert every token. As below,
+# every chunk keeps >= 600 rows
 NORM_CHUNK_ROWS = 16384
 # backward rows per chunk; every chunk keeps >= 600 rows, so CUDA's per-row sums keep the full-size launch shape
 COMBINE_BACKWARD_CHUNK_ROWS = 16384
