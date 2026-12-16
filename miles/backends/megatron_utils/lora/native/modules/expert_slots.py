@@ -40,10 +40,10 @@ def _co_permute_slot_ids(dispatcher, slot_ids: torch.Tensor, num_experts: int) -
     return slot_ids
 
 
-def _single_live_slot_routing(per_expert, counts, alphas) -> ExpertSlotRouting | None:
+def _single_live_slot_routing(per_expert, alphas) -> ExpertSlotRouting | None:
     """With one claimed slot every rank's tokens are its tokens, so the routing needs no device work."""
     live = [slot for slot, alpha in enumerate(alphas) if alpha > 0]
-    if len(live) != 1 or any(count for slot, count in enumerate(counts) if slot != live[0]):
+    if len(live) != 1:
         return None
     per_expert = tuple(per_expert.tolist() if torch.is_tensor(per_expert) else per_expert)
     empty = (0,) * len(per_expert)
@@ -119,7 +119,7 @@ def install_expert_slot_routing(mlp: nn.Module, adapters: list[NativeMultiLoRAEx
         reference = adapters[0]
         counts = reference.token_counts_by_slot
         assert counts is not None, "call AdapterSlots.route_tokens before the MoE forward"
-        routing = _single_live_slot_routing(per_expert, counts, reference.lora_alphas_by_slot)
+        routing = _single_live_slot_routing(per_expert, reference.lora_alphas_by_slot)
         if routing is None:
             routing = build_expert_slot_routing(dispatcher, per_expert, counts, reference.context, hidden.device)
         for adapter in adapters:

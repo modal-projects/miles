@@ -123,8 +123,7 @@ def test_a_single_live_slot_skips_the_slot_permutation(monkeypatch):
         adapter.adapters[1].w2_B.normal_()
     counts, per_expert = (0, 4, 0), [3, 5]
     x = torch.randn(sum(per_expert), 5)
-    assert expert_slots._single_live_slot_routing(per_expert, (2, 2, 0), adapter.lora_alphas_by_slot) is None
-    fast = expert_slots._single_live_slot_routing(torch.tensor(per_expert), counts, adapter.lora_alphas_by_slot)
+    fast = expert_slots._single_live_slot_routing(torch.tensor(per_expert), adapter.lora_alphas_by_slot)
     assert fast.permutation is None and fast.counts == ((0, 0), (3, 5), (0, 0))
     adapter.routing = fast
     actual = adapter(x, nn.Identity())
@@ -132,3 +131,5 @@ def test_a_single_live_slot_skips_the_slot_permutation(monkeypatch):
     dispatcher = SimpleNamespace(hidden_shape_before_permute=(4, 6))
     adapter.routing = expert_slots.build_expert_slot_routing(dispatcher, per_expert, counts, context, "cpu")
     assert torch.equal(actual, adapter(x, nn.Identity()))
+    adapter.init_slot(0, 4, 6)
+    assert expert_slots._single_live_slot_routing(per_expert, adapter.lora_alphas_by_slot) is None
