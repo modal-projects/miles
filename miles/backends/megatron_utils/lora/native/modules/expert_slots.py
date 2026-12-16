@@ -23,9 +23,16 @@ class ExpertSlotRouting:
 def _co_permute_slot_ids(dispatcher, slot_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
     # Megatron is optional on CPU hosts that import the native adapter definitions.
     from megatron.core.tensor_parallel.mappings import all_to_all
-    from megatron.core.transformer.moe.moe_utils import sort_chunks_by_idxs
+    from megatron.core.transformer.moe.moe_utils import permute, sort_chunks_by_idxs
 
-    slot_ids = slot_ids.index_select(0, dispatcher.reversed_local_input_permutation_mapping)
+    fused = dispatcher.config.moe_permute_fusion
+    if fused:
+        # TE's fused permute returns its own row map, so move the ids with the same fused ops as the tokens
+        slot_ids, *_ = permute(
+            slot_ids.view(-1, 1).float(), dispatcher.routing_map, num_out_tokens=dispatcher.num_out_tokens, fused=True
+        )
+    else:
+        slot_ids = slot_ids.index_select(0, dispatcher.reversed_local_input_permutation_mapping)
     if dispatcher.ep_size > 1:
         slot_ids = all_to_all(
             dispatcher.ep_group, slot_ids, list(dispatcher.output_splits), list(dispatcher.input_splits)
@@ -35,9 +42,9 @@ def _co_permute_slot_ids(dispatcher, slot_ids: torch.Tensor, num_experts: int) -
             slot_ids,
             dispatcher.num_global_tokens_per_local_expert.ravel(),
             dispatcher.sort_input_by_local_experts,
-            fused=False,
+            fused=fused,
         )
-    return slot_ids
+    return slot_ids.view(-1).to(torch.int32)
 
 
 def build_expert_slot_routing(dispatcher, per_expert, counts, context, device) -> ExpertSlotRouting:
