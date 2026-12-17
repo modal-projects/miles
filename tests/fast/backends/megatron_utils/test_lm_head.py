@@ -75,6 +75,23 @@ def test_project_scales_the_logits_as_the_model_would(scale):
     torch.testing.assert_close(context.project(rows), logits if scale is None else logits * scale)
 
 
+def test_project_casts_fp32_hidden_rows_to_output_weight_dtype():
+    """combined-1F1B PostProcessNode upcasts postprocess outputs to fp32; project must match weight dtype."""
+    layer, context = _OutputLayer(hidden=8, vocab=16).to(torch.bfloat16), LMHeadContext()
+    hidden_bf16 = torch.randn(4, 1, 8, dtype=torch.bfloat16)
+    hidden = hidden_states_output_processor(
+        hidden_states=hidden_bf16,
+        output_layer=layer,
+        output_weight=None,
+        context=context,
+    )
+    rows_fp32 = hidden.squeeze(0).float()
+    expected = rows_fp32.to(torch.bfloat16) @ layer.weight.t()
+    out = context.project(rows_fp32)
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out, expected)
+
+
 def test_a_model_with_the_hook_is_accepted():
     check_model_takes_output_processor([_ModelWithHook(), _ModelWithHook()])
 
