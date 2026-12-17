@@ -146,3 +146,65 @@ def test_ep_shared_outer_marks_non_zero_ep_ranks_shared(monkeypatch, ep_rank, is
     for param in (fc1.w1_B, fc1.w3_B, fc2.w2_A):
         assert not getattr(param, "shared", False)
         assert getattr(param, "allreduce", True) is (not is_ep)
+
+
+@pytest.mark.parametrize("pre_dispatched", [False, True])
+def test_expert_routing_uses_symm_nvlink_ep_slot_transport(pre_dispatched):
+    """When Symm NVLink EP is active, slot routing uses symm_dispatch_slot_ids (or pre-dispatched cache)
+    without reading legacy A2A attributes."""
+    context = _context()
+    called_with = []
+    # Dispatched rows arrive in expert-major order with interleaved warp-atomic slot IDs:
+    # expert 0 gets rows from slots [2, 0, 2]; expert 1 gets rows from slots [0, 1].
+    dispatched = torch.tensor([2, 0, 2, 0, 1], dtype=torch.int32)
+
+    class _SymmDispatcher:
+        is_symm_nvlink_ep_active = True
+        hidden_shape_before_permute = (4, 6)
+        # Legacy A2A attrs are intentionally None under Symm NVLink EP.
+        reversed_local_input_permutation_mapping = None
+        input_splits = None
+        output_splits = None
+
+        def get_symm_dispatched_slot_ids(self, *, require: bool = True):
+            assert not require
+            return dispatched if pre_dispatched else None
+
+        def symm_dispatch_slot_ids(self, local_slot_ids: torch.Tensor) -> torch.Tensor:
+            called_with.append(local_slot_ids.tolist())
+            return dispatched
+
+    routing = expert_slots.build_expert_slot_routing(
+        _SymmDispatcher(), per_expert=[3, 2], counts=(2, 1, 1), context=context, device="cpu"
+    )
+    if pre_dispatched:
+        assert called_with == []
+    else:
+        assert called_with == [[0, 0, 1, 2]]
+    assert routing.counts == ((1, 1), (0, 1), (2, 0))
+    # Verify permutation groups by (slot, expert) and inverse restores expert-major order.
+    grouped_slots = dispatched.index_select(0, routing.permutation)
+    assert grouped_slots.tolist() == [0, 0, 1, 2, 2]
+    assert grouped_slots.index_select(0, routing.inverse).tolist() == dispatched.tolist()
+
+
+def test_expert_routing_symm_nvlink_ep_empty_rank():
+    """Symm NVLink EP still invokes collective symm_dispatch_slot_ids when local T == 0."""
+    context = _context()
+    called_with = []
+
+    class _EmptySymmDispatcher:
+        is_symm_nvlink_ep_active = True
+        hidden_shape_before_permute = (0, 6)
+
+        def symm_dispatch_slot_ids(self, local_slot_ids: torch.Tensor) -> torch.Tensor:
+            called_with.append(local_slot_ids.tolist())
+            return torch.empty(0, dtype=torch.int32)
+
+    routing = expert_slots.build_expert_slot_routing(
+        _EmptySymmDispatcher(), per_expert=[0, 0], counts=(0, 0, 0), context=context, device="cpu"
+    )
+    assert called_with == [[]]
+    assert routing.counts == ((0, 0), (0, 0), (0, 0))
+    assert routing.permutation.numel() == 0
+    assert routing.inverse.numel() == 0

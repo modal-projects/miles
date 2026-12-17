@@ -588,7 +588,18 @@ def _has_real_bias(mod: nn.Module) -> bool:
 
 
 def _co_permute_slot_ids_fast(dispatcher, slot_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
-    """Co-permute per-token slot_ids with Megatron's all-to-all dispatcher (zero CPU sync)."""
+    """Co-permute per-token slot_ids with Megatron's all-to-all or Symm NVLink EP dispatcher."""
+    if getattr(
+        dispatcher, "is_symm_nvlink_ep_active", False
+    ):  # config-access-exempt: optional Megatron Symm NVLink EP property on MoEAlltoAllTokenDispatcher
+        get_dispatched = getattr(
+            dispatcher, "get_symm_dispatched_slot_ids", None
+        )  # config-access-exempt: optional Symm NVLink EP pre-dispatched slot accessor
+        dispatched = get_dispatched(require=False) if get_dispatched is not None else None
+        if dispatched is None:
+            dispatched = dispatcher.symm_dispatch_slot_ids(slot_ids)
+        return dispatched.view(-1).to(torch.int32)
+
     from megatron.core.tensor_parallel.mappings import all_to_all
     from megatron.core.transformer.moe.moe_utils import sort_chunks_by_idxs
 

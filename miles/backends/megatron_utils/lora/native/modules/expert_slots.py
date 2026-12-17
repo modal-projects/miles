@@ -21,6 +21,19 @@ class ExpertSlotRouting:
 
 
 def _co_permute_slot_ids(dispatcher, slot_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    # Symmetric NVLink EP transports slot_ids directly via the exact warp-atomic (dst_ranks, dst_rows)
+    # placement from token_dispatch(); legacy A2A permute fields are intentionally None.
+    if getattr(
+        dispatcher, "is_symm_nvlink_ep_active", False
+    ):  # config-access-exempt: optional Megatron Symm NVLink EP property on MoEAlltoAllTokenDispatcher
+        get_dispatched = getattr(
+            dispatcher, "get_symm_dispatched_slot_ids", None
+        )  # config-access-exempt: optional Symm NVLink EP pre-dispatched slot accessor
+        dispatched = get_dispatched(require=False) if get_dispatched is not None else None
+        if dispatched is None:
+            dispatched = dispatcher.symm_dispatch_slot_ids(slot_ids)
+        return dispatched.view(-1).to(torch.int32)
+
     # Megatron is optional on CPU hosts that import the native adapter definitions.
     from megatron.core.tensor_parallel.mappings import all_to_all
     from megatron.core.transformer.moe.moe_utils import permute, sort_chunks_by_idxs
