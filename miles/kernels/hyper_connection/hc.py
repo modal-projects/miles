@@ -161,13 +161,13 @@ class _HCMixInject(torch.autograd.Function):
             _gate_mul_mean_bwd_kernel[(T,)](dmixed, gate, normed, dgate, dnormed, T, N=n, C=C, BLOCK_C=block_c(C))
 
         dz2 = dgate * gate * (1.0 - gate)
-        dw_up = dz2.t() @ s1
+        dw_up = (dz2.t() @ s1).to(w_up.dtype) if ctx.needs_input_grad[3] else None
         ds1 = dz2 @ w_up.float()
         sig_z1 = torch.sigmoid(z1)
         dz1 = ds1 * sig_z1 * (1.0 + z1 * (1.0 - sig_z1))
         dz1 = dz1 / n  # z1 = (N @ w_down^T) / n
-        dw_down = dz1.t() @ normed
-        dnormed += dz1 @ w_down.float()
+        dw_down = (dz1.t() @ normed).to(w_down.dtype) if ctx.needs_input_grad[2] else None
+        dnormed.addmm_(dz1, w_down.float())
 
         dw_inject = None
         if w_inject is not None and dh_post is not None and dh_post.numel() > 0:
@@ -175,11 +175,14 @@ class _HCMixInject(torch.autograd.Function):
             sig_u = torch.sigmoid(u)
             du = dh_post.float() * 2.0 * sig_u * (1.0 - sig_u)
             du = du / n
-            dw_inject = (du.t() @ normed).to(w_inject.dtype)
-            dnormed += du @ w_inject.float()
+            if ctx.needs_input_grad[4]:
+                dw_inject = (du.t() @ normed).to(w_inject.dtype)
+            dnormed.addmm_(du, w_inject.float())
 
-        x_hat = (x2d.float().view(T, n, C) * rstd.unsqueeze(-1)).view(T, W)
-        dweight = (dnormed * x_hat).sum(dim=0).to(weight.dtype)
+        dweight = None
+        if ctx.needs_input_grad[1]:
+            x_hat = (x2d.float().view(T, n, C) * rstd.unsqueeze(-1)).view(T, W)
+            dweight = (dnormed * x_hat).sum(dim=0).to(weight.dtype)
 
         dx = torch.empty_like(x2d)
         if T > 0:
@@ -187,8 +190,8 @@ class _HCMixInject(torch.autograd.Function):
         return (
             dx,
             dweight,
-            dw_down.to(w_down.dtype),
-            dw_up.to(w_up.dtype),
+            dw_down,
+            dw_up,
             dw_inject,
             None,
             None,
