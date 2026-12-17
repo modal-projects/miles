@@ -315,7 +315,8 @@ def test_initial_delta_publishes_loaded_trainer_then_switches_to_cached_update_c
         monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
         monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
         monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
-        initial_codec = codec = "bitcomp-zstd"
+        codec = "gap-zstd"
+        initial_codec = "bitcomp-zstd"
         frame_bytes = gpu_delta_publication.FRAME_BYTES
     else:
         frame_bytes = 1 << 16
