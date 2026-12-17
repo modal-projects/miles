@@ -142,3 +142,28 @@ def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, confi
     torch.testing.assert_close(torch.stack([output["loss"] for output in outputs]), expected_losses)
     torch.testing.assert_close(torch.cat([output["logprobs"] for output in outputs]), logprobs.detach())
     assert all(not output["loss"].requires_grad and not output["logprobs"].requires_grad for output in outputs)
+
+
+@pytest.mark.parametrize("loss_fn", ["ppo", "importance_sampling", "cispo", "dro"])
+def test_extreme_masked_logprobs_do_not_produce_nan_loss_or_grad(monkeypatch, loss_fn):
+    """Masked positions with extreme logprob differences (+/-1000) must not overflow exp into inf * 0 -> NaN."""
+    make_parallel_state()
+    monkeypatch.setattr(tinker_losses, "_target_logprobs", lambda _args, _batch, logits: [logits])
+    logprobs = torch.tensor([-1.0, 1000.0, -1000.0, -0.5], dtype=torch.float32, requires_grad=True)
+    sampling_logprobs = torch.tensor([-1.0, -1000.0, 1000.0, -0.5], dtype=torch.float32)
+    batch = {
+        "loss_fn": loss_fn,
+        "advantages": [[1.5, 2.0, -3.0, -0.5]],
+        "rollout_log_probs": [sampling_logprobs],
+        "loss_masks": [torch.tensor([1.0, 0.0, 0.0, 1.0])],
+        "total_lengths": [5],
+        "response_lengths": [4],
+        "sample_indices": [0],
+    }
+    loss, out = tinker_losses.TINKER_LOSS_FUNCTIONS[loss_fn](Namespace(qkv_format="thd"), batch, logprobs, None)
+    assert torch.isfinite(loss), f"{loss_fn} produced non-finite loss: {loss}"
+    loss.backward()
+    assert torch.isfinite(logprobs.grad).all(), f"{loss_fn} produced non-finite grad: {logprobs.grad}"
+    assert logprobs.grad[1].item() == 0.0
+    assert logprobs.grad[2].item() == 0.0
+    assert out["per_datum"][0]["loss"].isfinite()

@@ -1,11 +1,14 @@
 """Slot isolation on expert-major tokens, including empty slots and padded ranks."""
 
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.modules import expert_slots, moe
@@ -150,8 +153,8 @@ def test_ep_shared_outer_marks_non_zero_ep_ranks_shared(monkeypatch, ep_rank, is
 
 @pytest.mark.parametrize("pre_dispatched", [False, True])
 def test_expert_routing_uses_symm_nvlink_ep_slot_transport(pre_dispatched):
-    """When Symm NVLink EP is active, slot routing uses symm_dispatch_slot_ids (or pre-dispatched cache)
-    without reading legacy A2A attributes."""
+    """When Symm NVLink EP is active, slot routing uses explicit has_pre_dispatched_symm_slot_ids
+    (require=True when True; collective symm_dispatch_slot_ids otherwise) without reading legacy A2A attrs."""
     context = _context()
     called_with = []
     # Dispatched rows arrive in expert-major order with interleaved warp-atomic slot IDs:
@@ -160,6 +163,7 @@ def test_expert_routing_uses_symm_nvlink_ep_slot_transport(pre_dispatched):
 
     class _SymmDispatcher:
         is_symm_nvlink_ep_active = True
+        has_pre_dispatched_symm_slot_ids = pre_dispatched
         hidden_shape_before_permute = (4, 6)
         # Legacy A2A attrs are intentionally None under Symm NVLink EP.
         reversed_local_input_permutation_mapping = None
@@ -167,8 +171,8 @@ def test_expert_routing_uses_symm_nvlink_ep_slot_transport(pre_dispatched):
         output_splits = None
 
         def get_symm_dispatched_slot_ids(self, *, require: bool = True):
-            assert not require
-            return dispatched if pre_dispatched else None
+            assert require is True
+            return dispatched
 
         def symm_dispatch_slot_ids(self, local_slot_ids: torch.Tensor) -> torch.Tensor:
             called_with.append(local_slot_ids.tolist())
@@ -186,6 +190,85 @@ def test_expert_routing_uses_symm_nvlink_ep_slot_transport(pre_dispatched):
     grouped_slots = dispatched.index_select(0, routing.permutation)
     assert grouped_slots.tolist() == [0, 0, 1, 2, 2]
     assert grouped_slots.index_select(0, routing.inverse).tolist() == dispatched.tolist()
+
+
+def test_expert_routing_symm_nvlink_ep_ignores_local_cache_without_explicit_flag():
+    """Never make a rank-local decision from cached slot_ids unless has_pre_dispatched_symm_slot_ids is True."""
+    from miles.backends.megatron_utils.lora.native.modules import cutedsl_multilora
+
+    dispatched = torch.tensor([1, 0, 2], dtype=torch.int32)
+    calls = []
+
+    class _CachedButNotPreDispatched:
+        is_symm_nvlink_ep_active = True
+        has_pre_dispatched_symm_slot_ids = False
+
+        def get_symm_dispatched_slot_ids(self, *, require: bool = True):
+            raise AssertionError("must not probe cached slot_ids when has_pre_dispatched_symm_slot_ids is False")
+
+        def symm_dispatch_slot_ids(self, local_slot_ids: torch.Tensor) -> torch.Tensor:
+            calls.append(local_slot_ids.tolist())
+            return dispatched
+
+    disp = _CachedButNotPreDispatched()
+    ids = torch.tensor([0, 1, 2], dtype=torch.int32)
+    out_stock = expert_slots._co_permute_slot_ids(disp, ids, num_experts=2)
+    out_fast = cutedsl_multilora._co_permute_slot_ids_fast(disp, ids, num_experts=2)
+    assert torch.equal(out_stock, dispatched)
+    assert torch.equal(out_fast, dispatched)
+    assert calls == [[0, 1, 2], [0, 1, 2]]
+
+
+def _run_symm_pool_unanimous_worker(rank: int, world_size: int, port: int, *, mode: str) -> None:
+    init_gloo(rank, world_size, port=port)
+    from megatron.core.transformer.moe import symm_nvlink_ep as sne
+
+    sne.release_symm_nvlink_ep_pools()
+    orig_have = sne.HAVE_SYMM_MEM
+    orig_symm = sne.symm_mem
+    orig_is_avail = torch.cuda.is_available
+    orig_dev_count = torch.cuda.device_count
+    orig_init = sne._SymmNVLinkEPPool.__init__
+    try:
+        sne.HAVE_SYMM_MEM = True
+        sne.symm_mem = SimpleNamespace()
+        torch.cuda.is_available = lambda: True
+        if mode == "ineligible_rank1":
+            torch.cuda.device_count = lambda: (world_size if rank == 0 else 1)
+        else:
+            torch.cuda.device_count = lambda: world_size
+
+        def fake_init(self, ep_group, raw_group, num_experts, hidden_size):
+            del ep_group, raw_group, num_experts, hidden_size
+            if mode == "init_fail_rank1" and rank == 1:
+                raise RuntimeError("simulated symmetric alloc failure on rank 1")
+            self.dispatch_ctas = 1
+            self.combine_ctas = 1
+            self.dispatch_bwd_ctas = 1
+            self.num_warps = 1
+
+        sne._SymmNVLinkEPPool.__init__ = fake_init
+        pool = sne._SymmNVLinkEPPool.get(dist.group.WORLD, num_experts=8, hidden_size=16)
+        if mode == "all_ok":
+            assert pool is not None
+        else:
+            assert pool is None, f"rank {rank} split from EP peers in mode={mode}"
+        # Cached decision must remain unanimous on subsequent calls.
+        assert sne._SymmNVLinkEPPool.get(dist.group.WORLD, num_experts=8, hidden_size=16) is pool
+    finally:
+        sne.HAVE_SYMM_MEM = orig_have
+        sne.symm_mem = orig_symm
+        torch.cuda.is_available = orig_is_avail
+        torch.cuda.device_count = orig_dev_count
+        sne._SymmNVLinkEPPool.__init__ = orig_init
+        sne.release_symm_nvlink_ep_pools()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["ineligible_rank1", "init_fail_rank1", "all_ok"])
+def test_symm_nvlink_ep_pool_init_is_unanimous_across_ep_ranks(mode: str):
+    run_multiprocess(partial(_run_symm_pool_unanimous_worker, mode=mode), world_size=2)
 
 
 def test_expert_routing_symm_nvlink_ep_empty_rank():

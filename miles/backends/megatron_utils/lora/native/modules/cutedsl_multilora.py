@@ -592,11 +592,11 @@ def _co_permute_slot_ids_fast(dispatcher, slot_ids: torch.Tensor, num_experts: i
     if getattr(
         dispatcher, "is_symm_nvlink_ep_active", False
     ):  # config-access-exempt: optional Megatron Symm NVLink EP property on MoEAlltoAllTokenDispatcher
-        get_dispatched = getattr(
-            dispatcher, "get_symm_dispatched_slot_ids", None
-        )  # config-access-exempt: optional Symm NVLink EP pre-dispatched slot accessor
-        dispatched = get_dispatched(require=False) if get_dispatched is not None else None
-        if dispatched is None:
+        if getattr(
+            dispatcher, "has_pre_dispatched_symm_slot_ids", False
+        ):  # config-access-exempt: explicit Symm NVLink EP pre-dispatch flag set during dispatch_preprocess
+            dispatched = dispatcher.get_symm_dispatched_slot_ids(require=True)
+        else:
             dispatched = dispatcher.symm_dispatch_slot_ids(slot_ids)
         return dispatched.view(-1).to(torch.int32)
 

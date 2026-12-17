@@ -118,6 +118,7 @@ def fused_lm_head_log_probs_and_entropy(
     with_entropy: bool = False,
     entropy_requires_grad: bool = True,
     tile_rows: int,
+    tile_sync_group: dist.ProcessGroup | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """``fused_log_probs_and_entropy`` of ``project(hidden)`` at ``rows``, without building all the logits.
 
@@ -126,6 +127,10 @@ def fused_lm_head_log_probs_and_entropy(
     ``fused_log_probs_and_entropy`` under activation checkpointing: only the tile's row indices are kept, and
     the backward replays the tile's forward, collectives included, then backpropagates through ``project``'s
     own backward, so the output layer computes its gradients. The largest buffer is one tile of logits.
+
+    When ``tile_sync_group`` spans multiple ranks (e.g. GTP weight-rematerialization peers whose output layer
+    issues collectives on every projection), all ranks synchronize their tile count to the group maximum and
+    pad trailing tiles with empty selections so forward and checkpointed backward collectives stay in lockstep.
     """
 
     def tile_log_probs(hidden: Tensor, row_tile: Tensor, target_tile: Tensor) -> tuple[Tensor, Tensor | None]:
@@ -143,9 +148,20 @@ def fused_lm_head_log_probs_and_entropy(
         )
 
     # an empty selection still splits into one empty tile, so a rank that scores nothing stays in the graph
+    row_tiles = list(rows.split(tile_rows))
+    target_tiles = list(targets.split(tile_rows))
+    if tile_sync_group is not None and dist.get_world_size(tile_sync_group) > 1:
+        tile_count = torch.tensor(len(row_tiles), dtype=torch.int64, device=rows.device)
+        dist.all_reduce(tile_count, op=dist.ReduceOp.MAX, group=tile_sync_group)
+        max_tiles = int(tile_count.item())
+        if max_tiles > len(row_tiles):
+            pad_tiles = max_tiles - len(row_tiles)
+            row_tiles.extend(rows.new_empty(0) for _ in range(pad_tiles))
+            target_tiles.extend(targets.new_empty(0) for _ in range(pad_tiles))
+
     tiles = [
         checkpoint(tile_log_probs, hidden, row_tile, target_tile, use_reentrant=False)
-        for row_tile, target_tile in zip(rows.split(tile_rows), targets.split(tile_rows), strict=True)
+        for row_tile, target_tile in zip(row_tiles, target_tiles, strict=True)
     ]
     log_probs = torch.cat([log_probs for log_probs, _ in tiles])
     return log_probs, (torch.cat([entropy for _, entropy in tiles]) if with_entropy else None)

@@ -478,12 +478,16 @@ def _fused_log_probs_and_entropy(
         entropy_requires_grad=entropy_requires_grad,
     )
     if lm_head is not None:
+        tile_sync_group = getattr(
+            lm_head, "tile_sync_group", None
+        )  # config-access-exempt: optional LMHeadContext GTP tile-sync ProcessGroup
         log_probs, entropy = fused_lm_head_log_probs_and_entropy(
             flat_output,
             lm_head.project,
             rows,
             all_targets,
             tile_rows=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else DEFAULT_LM_HEAD_TILE_ROWS,
+            tile_sync_group=tile_sync_group,
             **common,
         )
     else:

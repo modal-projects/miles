@@ -12,6 +12,8 @@ from miles.backends.megatron_utils._frontier_phase_profiler import (
     get_active_tracker,
     get_frontier_signal_probe,
     get_multi_lora_slot_recorder,
+    maybe_emit_frontier_adapter_artifacts,
+    maybe_load_frontier_init_adapter,
 )
 from miles.backends.megatron_utils.initialize import is_first_replica_megatron_main_rank
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
@@ -49,6 +51,8 @@ def run_forward_backward(
     global _LAST_MULTI_LORA_MODEL
     if not forward_only:
         _LAST_MULTI_LORA_MODEL = model
+        if _MULTI_LORA_OPTIM_STEP_COUNT == 0:
+            maybe_emit_frontier_adapter_artifacts(model, force=True)
     signal_probe = get_frontier_signal_probe()
     if signal_probe is not None and not forward_only and _MULTI_LORA_OPTIM_STEP_COUNT == 0:
         signal_probe.on_train_step_start(0, 0, model)
@@ -163,8 +167,11 @@ def load_slot(
 ) -> SlotOptimizer:
     # the gateway takes no per-adapter seed
     adapter_slots.init(slot, rank, alpha, seed=None)
+    # Load opt-in canonical init weights BEFORE SlotOptimizer copies BF16 params to FP32 masters.
+    maybe_load_frontier_init_adapter(model, slots=[slot])
     slot_optimizer = SlotOptimizer(args, model, slot, adapter_slots.slot_parameters(slot))
     slot_optimizer.zero_grads()
+    maybe_emit_frontier_adapter_artifacts(model, force=False)
     return slot_optimizer
 
 

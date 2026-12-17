@@ -20,12 +20,15 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import resource
 import shutil
 import statistics
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +40,41 @@ logger = logging.getLogger(__name__)
 _ACTIVE_TRACKER: FrontierStepPhaseTracker | None = None
 _ACTIVE_SLOT_RECORDER: MultiLoRASlotSignalRecorder | None = None
 _SKETCH_DIM = 4096
+_INIT_ADAPTER_CACHE: dict[tuple[str, int], dict[str, torch.Tensor]] = {}
+_EMITTED_MANIFEST_KEYS: set[tuple[int, str, str]] = set()
+
+_HF_LAYER_PREFIX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.*)$")
+_MEGATRON_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+_SLOT_ADAPTER_RE = re.compile(
+    r"^(?P<block>.+?)\.(?P<adapter_attr>lora_[A-Za-z0-9_]+_adapter)(?:\.adapters\.(?P<slot>\d+))?\.(?P<param>[A-Za-z0-9_]+)_(?P<ab>[AB])$"
+)
+_EXPERT_BRANCH_TO_HF = {
+    "w1": "gate_proj",
+    "w3": "up_proj",
+    "w2": "down_proj",
+}
+_GDN_PREFIX_TO_HF = {
+    "q": "in_proj_q",
+    "k": "in_proj_k",
+    "v": "in_proj_v",
+    "z": "in_proj_z",
+    "b": "in_proj_b",
+    "a": "in_proj_a",
+    "o": "out_proj",
+}
+_ATTN_PREFIX_TO_HF = {
+    "q": "q_proj",
+    "k": "k_proj",
+    "v": "v_proj",
+    "o": "o_proj",
+}
+_MLP_PREFIX_TO_HF = {
+    "gate": "gate_proj",
+    "up": "up_proj",
+    "down": "down_proj",
+    "fc1": "gate_up_proj",
+    "fc2": "down_proj",
+}
 
 
 def get_active_tracker() -> FrontierStepPhaseTracker | None:
@@ -85,7 +123,13 @@ def _param_seed64(param_key: str) -> int:
     return int.from_bytes(digest, "little", signed=False)
 
 
-def _count_sketch_add_(sketch: torch.Tensor, tensor: torch.Tensor, *, param_key: str) -> float:
+def _count_sketch_add_(
+    sketch: torch.Tensor,
+    tensor: torch.Tensor,
+    *,
+    param_key: str,
+    global_offset: int = 0,
+) -> float:
     """Accumulate `tensor` into 1D float64 CountSketch `sketch` in O(n) and return exact ||t||_2^2.
 
     Matches `frontier.training.signal_probe.count_sketch_add_` bit-for-bit so polarization-identity
@@ -109,7 +153,7 @@ def _count_sketch_add_(sketch: torch.Tensor, tensor: torch.Tensor, *, param_key:
         end = min(n, start + chunk)
         vals = flat[start:end].to(dtype=torch.float64)
         norm_sq += float(torch.dot(vals, vals).item())
-        idx = torch.arange(start, end, device=vals.device, dtype=torch.int64)
+        idx = torch.arange(global_offset + start, global_offset + end, device=vals.device, dtype=torch.int64)
         h = (idx ^ seed_i64) * c1
         h = h ^ (h >> 29)
         h = h * c2
@@ -121,28 +165,1046 @@ def _count_sketch_add_(sketch: torch.Tensor, tensor: torch.Tensor, *, param_key:
 
 
 def _classify_param_bucket(name: str) -> str:
-    try:
-        from frontier.training.signal_probe import classify_param_bucket
-
-        return classify_param_bucket(name)
-    except ImportError:
-        pass
     low = name.lower()
     if any(k in low for k in ("embedding", "word_embeddings", "output_layer", "lm_head")):
         return "embed_lm_head"
-    if "router" in low or ".mlp.gate." in low:
+    if "router" in low or ".mlp.gate." in low or "|mlp.gate|" in low:
         return "moe_router"
-    if "shared_experts" in low:
+    if "shared_expert" in low:
         return "shared_experts"
     if "experts" in low:
         return "routed_experts"
     if "linear_attn" in low or "gdn" in low or "kda" in low:
         return "gdn_proj"
-    if any(k in low for k in ("self_attention", "linear_qkv", "linear_proj")):
+    if any(
+        k in low
+        for k in (
+            "self_attn",
+            "self_attention",
+            "linear_qkv",
+            "linear_proj",
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+        )
+    ):
         return "attn_qkv_out"
-    if any(k in low for k in ("mlp.linear_fc1", "mlp.linear_fc2")):
+    if any(
+        k in low
+        for k in (
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+            "mlp.gate_up_proj",
+            "mlp.linear_fc1",
+            "mlp.linear_fc2",
+        )
+    ):
         return "dense_mlp"
     return "other"
+
+
+def _read_parallel_coords() -> dict[str, int]:
+    coords = {
+        "dp_rank": 0,
+        "edp_rank": 0,
+        "tp_rank": 0,
+        "tp_size": 1,
+        "cp_rank": 0,
+        "pp_rank": 0,
+        "ep_rank": 0,
+        "ep_size": 1,
+        "etp_rank": 0,
+    }
+    try:
+        from megatron.core import mpu
+
+        coords["dp_rank"] = mpu.get_data_parallel_rank(with_context_parallel=False)
+        coords["cp_rank"] = mpu.get_context_parallel_rank()
+        coords["tp_rank"] = mpu.get_tensor_model_parallel_rank()
+        coords["tp_size"] = mpu.get_tensor_model_parallel_world_size()
+        coords["pp_rank"] = mpu.get_pipeline_model_parallel_rank()
+        coords["ep_rank"] = mpu.get_expert_model_parallel_rank()
+        coords["ep_size"] = mpu.get_expert_model_parallel_world_size()
+        coords["edp_rank"] = mpu.get_expert_data_parallel_rank()
+        coords["etp_rank"] = mpu.get_expert_tensor_parallel_rank()
+    except Exception:  # noqa: BLE001
+        pass
+    return coords
+
+
+def _parse_hf_block_prefix(hf_prefix: str) -> tuple[int | None, str]:
+    """Parse an adapter's ``hf_prefix`` into ``(layer_idx, block_path)``."""
+    cleaned = hf_prefix.rstrip(".")
+    match = _HF_LAYER_PREFIX_RE.search(cleaned)
+    if match:
+        return int(match.group(1)), match.group(2).rstrip(".")
+    return None, cleaned
+
+
+def canonical_adapter_key(
+    name: str,
+    param: torch.nn.Parameter | None = None,
+    slot_id: int = 0,
+    *,
+    expert_idx: int | None = None,
+) -> str:
+    """Map a Miles Native Multi-LoRA parameter name to an engine-agnostic canonical key.
+
+    Format:
+    - Dense / Attention / GDN / Shared Expert: ``slot{slot}|L{layer}|{hf_proj}|{lora_A|lora_B}``
+    - Routed Expert shared-outer (2D): ``slot{slot}|L{layer}|mlp.experts.{proj}|shared_outer|{lora_A|lora_B}``
+    - Routed Expert per-expert (2D slice): ``slot{slot}|L{layer}|mlp.experts.{proj}|E{e}|{lora_A|lora_B}``
+    - Unembedding: ``slot{slot}|lm_head|{lora_A|lora_B}``
+    """
+    if name.startswith(f"slot{slot_id}|") and name.count("|") >= 2:
+        return name
+
+    # Check if the parameter already carries a global HF draw key (exact under PP > 1).
+    draw = (
+        getattr(param, "lora_draw", None) if param is not None else None
+    )  # config-access-exempt: Native LoRA A parameters carry LoRADraw metadata
+    draw_key = (
+        getattr(draw, "key", None) if draw is not None else None
+    )  # config-access-exempt: LoRADraw.key holds canonical HF projection path
+
+    # Strip Megatron DDP / Float16Module wrappers (e.g. module.module.decoder...).
+    stripped = name
+    for prefix in ("module.",):
+        while stripped.startswith(prefix):
+            stripped = stripped[len(prefix) :]
+
+    # Output head (lm_head).
+    if "lora_lm_head_adapter" in stripped or stripped.endswith((".head_A", ".head_B")):
+        factor = "lora_A" if stripped.endswith("_A") else "lora_B"
+        return f"slot{slot_id}|lm_head|{factor}"
+
+    layer_match = _MEGATRON_LAYER_RE.search(stripped)
+    if layer_match:
+        layer_idx = int(layer_match.group(1))
+        rest = layer_match.group(2)
+        if isinstance(draw_key, str):
+            draw_layer, _ = _parse_hf_block_prefix(draw_key)
+            if draw_layer is not None:
+                layer_idx = draw_layer
+        m = _SLOT_ADAPTER_RE.match(rest)
+        if m:
+            block = m.group("block")
+            param_prefix = m.group("param")
+            factor = f"lora_{m.group('ab')}"
+            if block.endswith("mlp.experts"):
+                proj = _EXPERT_BRANCH_TO_HF.get(param_prefix, param_prefix)
+                if param is not None and param.ndim == 2:
+                    return f"slot{slot_id}|L{layer_idx}|mlp.experts.{proj}|shared_outer|{factor}"
+                if expert_idx is not None:
+                    return f"slot{slot_id}|L{layer_idx}|mlp.experts.{proj}|E{expert_idx}|{factor}"
+                return f"slot{slot_id}|L{layer_idx}|mlp.experts.{proj}|{factor}"
+            if block.endswith("mlp.shared_experts") or block.endswith("mlp.shared_expert"):
+                proj = _MLP_PREFIX_TO_HF.get(param_prefix, param_prefix)
+                return f"slot{slot_id}|L{layer_idx}|mlp.shared_expert.{proj}|{factor}"
+            if block == "mlp":
+                proj = _MLP_PREFIX_TO_HF.get(param_prefix, param_prefix)
+                return f"slot{slot_id}|L{layer_idx}|mlp.{proj}|{factor}"
+            if block.endswith("linear_attn"):
+                proj = _GDN_PREFIX_TO_HF.get(param_prefix, param_prefix)
+                return f"slot{slot_id}|L{layer_idx}|linear_attn.{proj}|{factor}"
+            if block.endswith("self_attention") or block.endswith("self_attn"):
+                proj = _ATTN_PREFIX_TO_HF.get(param_prefix, param_prefix)
+                return f"slot{slot_id}|L{layer_idx}|self_attn.{proj}|{factor}"
+
+    # Fallback: preserve slot prefix for synthetic/toy test parameters.
+    return f"slot{slot_id}|{name}"
+
+
+@dataclass(frozen=True)
+class CanonicalParamEntry:
+    """Metadata mapping one local Miles LoRA parameter to its engine-agnostic canonical tensor key(s)."""
+
+    slot: int
+    param: torch.nn.Parameter
+    megatron_name: str
+    layer_idx: int | None
+    hf_proj: str
+    factor: str  # "lora_A" or "lora_B"
+    is_expert: bool
+    is_shared_outer: bool
+    first_expert: int
+    num_local_experts: int
+    num_global_experts: int
+    tp_shard_dim: int | None
+    tp_rank: int
+    tp_size: int
+    ep_rank: int
+    ep_size: int
+
+    @property
+    def slot0_schema_key(self) -> str:
+        if self.layer_idx is None:
+            return f"{self.hf_proj}|{self.factor}"
+        if self.is_expert:
+            if self.is_shared_outer:
+                return f"L{self.layer_idx}|{self.hf_proj}|shared_outer|{self.factor}"
+            return f"L{self.layer_idx}|{self.hf_proj}|E[0..{self.num_global_experts - 1}]|{self.factor}"
+        return f"L{self.layer_idx}|{self.hf_proj}|{self.factor}"
+
+    @property
+    def global_shape(self) -> list[int]:
+        if self.is_expert and not self.is_shared_outer:
+            return [self.num_global_experts, *self.param.shape[1:]]
+        shape = list(self.param.shape)
+        if self.tp_shard_dim is not None and self.tp_size > 1:
+            shape[self.tp_shard_dim] *= self.tp_size
+        return shape
+
+    def canonical_key(self, *, expert_idx: int | None = None) -> str:
+        if self.layer_idx is None:
+            return f"slot{self.slot}|{self.hf_proj}|{self.factor}"
+        if self.is_expert:
+            if self.is_shared_outer:
+                return f"slot{self.slot}|L{self.layer_idx}|{self.hf_proj}|shared_outer|{self.factor}"
+            assert expert_idx is not None
+            return f"slot{self.slot}|L{self.layer_idx}|{self.hf_proj}|E{expert_idx}|{self.factor}"
+        return f"slot{self.slot}|L{self.layer_idx}|{self.hf_proj}|{self.factor}"
+
+    def iter_logical_slices(self, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor, int]]:
+        """Yield ``(canonical_key, slice_tensor, global_offset)`` chunks for EP/TP-invariant CountSketch."""
+        if self.is_expert and not self.is_shared_outer:
+            for local_idx in range(self.num_local_experts):
+                e = self.first_expert + local_idx
+                yield self.canonical_key(expert_idx=e), tensor[local_idx], 0
+            return
+        key = self.canonical_key()
+        if self.tp_shard_dim is None or self.tp_size <= 1:
+            yield key, tensor, 0
+            return
+        if self.tp_shard_dim == 0:
+            yield key, tensor, self.tp_rank * tensor.numel()
+            return
+        # Row-parallel A [r, in_local] sharded on dim 1: each row sits at row_i * in_full + tp_rank * in_local.
+        in_local = tensor.shape[1]
+        in_full = in_local * self.tp_size
+        col_offset = self.tp_rank * in_local
+        for row_idx in range(tensor.shape[0]):
+            yield key, tensor[row_idx], row_idx * in_full + col_offset
+
+
+def _iter_native_adapter_entries(
+    adapter: torch.nn.Module,
+    *,
+    slot: int,
+    param_names: dict[int, str],
+    coords: dict[str, int],
+) -> Iterator[CanonicalParamEntry]:
+    from miles.backends.megatron_utils.lora.native.modules.lm_head import LoRAOutputHead
+    from miles.backends.megatron_utils.lora.native.modules.moe import (
+        LoRAGroupedFC1,
+        LoRAGroupedFC2,
+        LoRAPerExpertLinear,
+    )
+    from miles.backends.megatron_utils.lora.native.spec.base import ShardLayout
+
+    tp_size = adapter.context.tp_size
+    tp_rank = adapter.tp_rank
+    ep_rank = coords["ep_rank"]
+    ep_size = coords["ep_size"]
+
+    if isinstance(adapter, LoRAOutputHead):
+        for attr, factor, shard_dim in (("head_A", "lora_A", None), ("head_B", "lora_B", 0)):
+            param = getattr(adapter, attr)  # config-access-exempt: LoRAOutputHead registers head_A/head_B
+            yield CanonicalParamEntry(
+                slot=slot,
+                param=param,
+                megatron_name=param_names.get(id(param), attr),
+                layer_idx=None,
+                hf_proj="lm_head",
+                factor=factor,
+                is_expert=False,
+                is_shared_outer=False,
+                first_expert=0,
+                num_local_experts=0,
+                num_global_experts=0,
+                tp_shard_dim=shard_dim if tp_size > 1 else None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+            )
+        return
+
+    layer_idx, block = _parse_hf_block_prefix(adapter.hf_prefix)
+
+    if isinstance(adapter, LoRAGroupedFC1):
+        for leaf, a_param, b_param in adapter.factors():
+            hf_proj = f"{block}.{leaf}" if block else leaf
+            is_ep = ep_size > 1 and not getattr(
+                a_param, "allreduce", True
+            )  # config-access-exempt: Megatron DDP marks EP expert params allreduce=False
+            eff_ep_size = ep_size if is_ep else 1
+            eff_ep_rank = ep_rank if is_ep else 0
+            num_local = int(b_param.shape[0])
+            num_global = num_local * eff_ep_size
+            first_expert = eff_ep_rank * num_local
+            yield CanonicalParamEntry(
+                slot=slot,
+                param=a_param,
+                megatron_name=param_names.get(id(a_param), f"{hf_proj}.lora_A"),
+                layer_idx=layer_idx,
+                hf_proj=hf_proj,
+                factor="lora_A",
+                is_expert=True,
+                is_shared_outer=bool(adapter.shared_outer),
+                first_expert=0 if adapter.shared_outer else first_expert,
+                num_local_experts=0 if adapter.shared_outer else num_local,
+                num_global_experts=0 if adapter.shared_outer else num_global,
+                tp_shard_dim=None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                ep_rank=eff_ep_rank,
+                ep_size=eff_ep_size,
+            )
+            yield CanonicalParamEntry(
+                slot=slot,
+                param=b_param,
+                megatron_name=param_names.get(id(b_param), f"{hf_proj}.lora_B"),
+                layer_idx=layer_idx,
+                hf_proj=hf_proj,
+                factor="lora_B",
+                is_expert=True,
+                is_shared_outer=False,
+                first_expert=first_expert,
+                num_local_experts=num_local,
+                num_global_experts=num_global,
+                tp_shard_dim=None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                ep_rank=eff_ep_rank,
+                ep_size=eff_ep_size,
+            )
+        return
+
+    if isinstance(adapter, LoRAGroupedFC2):
+        hf_proj = f"{block}.{adapter.hf_leaf}" if block else adapter.hf_leaf
+        a_param, b_param = adapter.w2_A, adapter.w2_B
+        is_ep = ep_size > 1 and not getattr(
+            a_param, "allreduce", True
+        )  # config-access-exempt: Megatron DDP marks EP expert params allreduce=False
+        eff_ep_size = ep_size if is_ep else 1
+        eff_ep_rank = ep_rank if is_ep else 0
+        num_local = int(a_param.shape[0])
+        num_global = num_local * eff_ep_size
+        first_expert = eff_ep_rank * num_local
+        yield CanonicalParamEntry(
+            slot=slot,
+            param=a_param,
+            megatron_name=param_names.get(id(a_param), f"{hf_proj}.lora_A"),
+            layer_idx=layer_idx,
+            hf_proj=hf_proj,
+            factor="lora_A",
+            is_expert=True,
+            is_shared_outer=False,
+            first_expert=first_expert,
+            num_local_experts=num_local,
+            num_global_experts=num_global,
+            tp_shard_dim=None,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            ep_rank=eff_ep_rank,
+            ep_size=eff_ep_size,
+        )
+        yield CanonicalParamEntry(
+            slot=slot,
+            param=b_param,
+            megatron_name=param_names.get(id(b_param), f"{hf_proj}.lora_B"),
+            layer_idx=layer_idx,
+            hf_proj=hf_proj,
+            factor="lora_B",
+            is_expert=True,
+            is_shared_outer=bool(adapter.shared_outer),
+            first_expert=0 if adapter.shared_outer else first_expert,
+            num_local_experts=0 if adapter.shared_outer else num_local,
+            num_global_experts=0 if adapter.shared_outer else num_global,
+            tp_shard_dim=None,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            ep_rank=eff_ep_rank,
+            ep_size=eff_ep_size,
+        )
+        return
+
+    if isinstance(adapter, LoRAPerExpertLinear):
+        hf_proj = f"{block}.{adapter.hf_leaf}" if block else adapter.hf_leaf
+        a_param, b_param = adapter.lora_A, adapter.lora_B
+        is_ep = ep_size > 1 and not getattr(
+            a_param, "allreduce", True
+        )  # config-access-exempt: Megatron DDP marks EP expert params allreduce=False
+        eff_ep_size = ep_size if is_ep else 1
+        eff_ep_rank = ep_rank if is_ep else 0
+        num_local = int(a_param.shape[0])
+        num_global = num_local * eff_ep_size
+        first_expert = eff_ep_rank * num_local
+        for param, factor in ((a_param, "lora_A"), (b_param, "lora_B")):
+            yield CanonicalParamEntry(
+                slot=slot,
+                param=param,
+                megatron_name=param_names.get(id(param), f"{hf_proj}.{factor}"),
+                layer_idx=layer_idx,
+                hf_proj=hf_proj,
+                factor=factor,
+                is_expert=True,
+                is_shared_outer=False,
+                first_expert=first_expert,
+                num_local_experts=num_local,
+                num_global_experts=num_global,
+                tp_shard_dim=None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                ep_rank=eff_ep_rank,
+                ep_size=eff_ep_size,
+            )
+        return
+
+    for projection in adapter.projection_specs:
+        hf_proj = f"{block}.{projection.hf_leaf}" if block else projection.hf_leaf
+        a_param = getattr(
+            adapter, f"{projection.param_prefix}_A"
+        )  # config-access-exempt: ProjectionSpec selects registered A parameter
+        b_param = getattr(
+            adapter, f"{projection.param_prefix}_B"
+        )  # config-access-exempt: ProjectionSpec selects registered B parameter
+        a_shard = 1 if (projection.layout == ShardLayout.ROW and tp_size > 1) else None
+        b_shard = 0 if (projection.layout == ShardLayout.COLUMN and tp_size > 1) else None
+        for param, factor, shard_dim in ((a_param, "lora_A", a_shard), (b_param, "lora_B", b_shard)):
+            yield CanonicalParamEntry(
+                slot=slot,
+                param=param,
+                megatron_name=param_names.get(id(param), f"{hf_proj}.{factor}"),
+                layer_idx=layer_idx,
+                hf_proj=hf_proj,
+                factor=factor,
+                is_expert=False,
+                is_shared_outer=False,
+                first_expert=0,
+                num_local_experts=0,
+                num_global_experts=0,
+                tp_shard_dim=shard_dim,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+            )
+
+
+def collect_canonical_adapter_entries(
+    model_chunks: Sequence[torch.nn.Module],
+    *,
+    slots: Sequence[int] | None = None,
+    coords: dict[str, int] | None = None,
+) -> list[CanonicalParamEntry]:
+    """Enumerate all Native LoRA parameters in ``model_chunks`` with engine-agnostic canonical metadata."""
+    from miles.backends.megatron_utils.lora.native.modules.linear import (
+        iter_adapters,
+        iter_multi_lora_adapters,
+    )
+
+    coords = coords if coords is not None else _read_parallel_coords()
+    param_names: dict[int, str] = {}
+    for chunk in model_chunks:
+        for name, param in chunk.named_parameters():
+            param_names[id(param)] = name
+
+    multi_adapters = list(iter_multi_lora_adapters(model_chunks))
+    entries: list[CanonicalParamEntry] = []
+    if multi_adapters:
+        slot_filter = set(slots) if slots is not None else None
+        for multi_adapter in multi_adapters:
+            for slot_id, adapter in enumerate(multi_adapter.adapters):
+                if slot_filter is not None and slot_id not in slot_filter:
+                    continue
+                entries.extend(_iter_native_adapter_entries(adapter, slot=slot_id, param_names=param_names, coords=coords))
+    else:
+        if slots is not None and 0 not in slots:
+            return []
+        for adapter in iter_adapters(model_chunks):
+            entries.extend(_iter_native_adapter_entries(adapter, slot=0, param_names=param_names, coords=coords))
+    return entries
+
+
+def _should_record_entry(entry: CanonicalParamEntry, coords: dict[str, int]) -> bool:
+    """Return True iff this rank owns a non-duplicate logical slice of ``entry``."""
+    if entry.is_expert:
+        if entry.is_shared_outer:
+            if getattr(
+                entry.param, "shared", False
+            ):  # config-access-exempt: Megatron DDP marks EP-replicated shared-outer factors with .shared
+                return False
+            return coords["edp_rank"] == 0 and coords["ep_rank"] == 0 and coords["etp_rank"] == 0
+        return coords["edp_rank"] == 0 and coords["etp_rank"] == 0
+    if coords["dp_rank"] != 0 or coords["cp_rank"] != 0:
+        return False
+    return entry.tp_shard_dim is not None or coords["tp_rank"] == 0
+
+
+def _gather_full_tp_tensor(tensor: torch.Tensor, entry: CanonicalParamEntry) -> torch.Tensor:
+    """Materialize the unsharded 2D tensor when ``entry`` is TP-sharded across ``tp_group``."""
+    if entry.tp_shard_dim is None or entry.tp_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return tensor
+    from megatron.core import mpu
+
+    tp_group = mpu.get_tensor_model_parallel_group()
+    gathered = [torch.empty_like(tensor) for _ in range(entry.tp_size)]
+    dist.all_gather(gathered, tensor.contiguous(), group=tp_group)
+    return torch.cat(gathered, dim=entry.tp_shard_dim)
+
+
+def _tensor_fp32_sha256(tensor: torch.Tensor) -> str:
+    arr = tensor.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def _load_init_adapter_dict(path: Path) -> dict[str, torch.Tensor]:
+    stat = path.stat()
+    cache_key = (str(path), stat.st_mtime_ns)
+    cached = _INIT_ADAPTER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(raw, dict) and "tensors" in raw and isinstance(raw["tensors"], dict):
+        tensors = raw["tensors"]
+    elif isinstance(raw, dict):
+        tensors = raw
+    else:
+        raise ValueError(f"[frontier-init-adapter] Expected dict[str, Tensor] in {path}, got {type(raw).__name__}")
+    _INIT_ADAPTER_CACHE.clear()
+    _INIT_ADAPTER_CACHE[cache_key] = tensors
+    return tensors
+
+
+def _parse_deterministic_init_spec(spec: str) -> tuple[int, float] | None:
+    if not spec.startswith("deterministic:"):
+        return None
+    parts = spec.split(":")
+    if len(parts) < 2 or not parts[1]:
+        raise ValueError(f"[frontier-init-adapter] Invalid deterministic init spec: {spec!r}")
+    seed = int(parts[1])
+    b_scale = 0.0
+    for part in parts[2:]:
+        if not part:
+            continue
+        if part.startswith("b_scale="):
+            b_scale = float(part.split("=", 1)[1])
+        else:
+            raise ValueError(f"[frontier-init-adapter] Unknown option {part!r} in deterministic init spec {spec!r}")
+    return seed, b_scale
+
+
+def _make_deterministic_canonical_tensor(
+    canonical_key: str,
+    shape: tuple[int, ...],
+    *,
+    factor: str,
+    seed: int,
+    b_scale: float,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if factor == "lora_B" and b_scale == 0.0:
+        return torch.zeros(shape, dtype=dtype, device=device)
+    digest = hashlib.blake2b(f"{seed}|{canonical_key}".encode("utf-8"), digest_size=8).digest()
+    key_seed = int.from_bytes(digest, "little", signed=False) & ((1 << 63) - 1)
+    gen = torch.Generator(device="cpu").manual_seed(key_seed)
+    scale = (1.0 if factor == "lora_A" else b_scale) / math.sqrt(max(1, int(shape[-1])))
+    t = torch.empty(shape, dtype=torch.float32, device="cpu").uniform_(-scale, scale, generator=gen)
+    return t.to(dtype=torch.bfloat16).to(dtype=dtype, device=device)
+
+
+def load_canonical_init_adapter(
+    model_chunks: Sequence[torch.nn.Module],
+    path: str | Path,
+    *,
+    slots: Sequence[int] | None = None,
+    coords: dict[str, int] | None = None,
+) -> int:
+    """Load canonical initial tensors into matching LoRA parameters.
+
+    ``path`` may be either:
+    - ``"deterministic:<seed>[:b_scale=<float>]"``: generates bit-identical BF16-quantized tensors
+      from blake2b-seeded CPU RNG per canonical key (zero disk/network transfer, matches Loom bit-for-bit).
+    - A ``.pt`` file path containing ``dict[canonical_key, Tensor]`` (or ``{"tensors": dict}``).
+
+    Validates every required key and shape atomically before mutating any parameter. Raises
+    ``KeyError`` / ``ValueError`` loudly if any trainable adapter parameter is missing or mismatched.
+    """
+    spec_str = str(path)
+    det_spec = _parse_deterministic_init_spec(spec_str)
+    entries = collect_canonical_adapter_entries(model_chunks, slots=slots, coords=coords)
+    if not entries:
+        raise RuntimeError(
+            f"[frontier-init-adapter] No Native LoRA parameters found for slots={slots} while loading {spec_str}"
+        )
+
+    if det_spec is not None:
+        seed, b_scale = det_spec
+        loaded_count = 0
+        with torch.no_grad():
+            for entry in entries:
+                param = entry.param
+                if entry.is_expert and not entry.is_shared_outer:
+                    slice_shape = tuple(param.shape[1:])
+                    for local_idx in range(entry.num_local_experts):
+                        e = entry.first_expert + local_idx
+                        key = entry.canonical_key(expert_idx=e)
+                        src = _make_deterministic_canonical_tensor(
+                            key,
+                            slice_shape,
+                            factor=entry.factor,
+                            seed=seed,
+                            b_scale=b_scale,
+                            dtype=param.dtype,
+                            device=param.device,
+                        )
+                        param[local_idx].copy_(src)
+                        loaded_count += 1
+                else:
+                    key = entry.canonical_key()
+                    full_shape = tuple(entry.global_shape)
+                    src = _make_deterministic_canonical_tensor(
+                        key,
+                        full_shape,
+                        factor=entry.factor,
+                        seed=seed,
+                        b_scale=b_scale,
+                        dtype=param.dtype,
+                        device=param.device,
+                    )
+                    if entry.tp_shard_dim is not None and entry.tp_size > 1:
+                        local_width = param.shape[entry.tp_shard_dim]
+                        lo = entry.tp_rank * local_width
+                        hi = lo + local_width
+                        src = src[lo:hi, :] if entry.tp_shard_dim == 0 else src[:, lo:hi]
+                    param.copy_(src)
+                    loaded_count += 1
+                main_param = getattr(
+                    param, "main_param", None
+                )  # config-access-exempt: Megatron optimizer optional fp32 master
+                if main_param is not None and main_param.shape == param.shape:
+                    main_param.data.copy_(param.data.to(dtype=main_param.dtype, device=main_param.device))
+        _enforce_slot_rank_padding(model_chunks, slots=slots)
+        logger.info(
+            "[frontier-init-adapter] Initialized %d canonical tensor slices deterministically (seed=%d, b_scale=%g, slots=%s)",
+            loaded_count,
+            seed,
+            b_scale,
+            slots if slots is not None else "all",
+        )
+        return loaded_count
+
+    init_path = Path(path)
+    if not init_path.is_file():
+        raise FileNotFoundError(f"[frontier-init-adapter] Init adapter file not found: {init_path}")
+    tensors = _load_init_adapter_dict(init_path)
+
+    plan: list[tuple[torch.Tensor, torch.Tensor, torch.nn.Parameter]] = []
+    missing: list[str] = []
+    mismatched: list[str] = []
+
+    for entry in entries:
+        param = entry.param
+        if entry.is_expert and not entry.is_shared_outer:
+            expected_2d = tuple(param.shape[1:])
+            for local_idx in range(entry.num_local_experts):
+                e = entry.first_expert + local_idx
+                key = entry.canonical_key(expert_idx=e)
+                src = tensors.get(key)
+                if src is None:
+                    missing.append(key)
+                    continue
+                if tuple(src.shape) != expected_2d:
+                    mismatched.append(f"{key}: file {tuple(src.shape)} != expected {expected_2d}")
+                    continue
+                plan.append((param[local_idx], src, param))
+            continue
+
+        key = entry.canonical_key()
+        src = tensors.get(key)
+        if src is None:
+            missing.append(key)
+            continue
+        expected_global = tuple(entry.global_shape)
+        if tuple(src.shape) != expected_global:
+            mismatched.append(f"{key}: file {tuple(src.shape)} != expected {expected_global}")
+            continue
+        if entry.tp_shard_dim is not None and entry.tp_size > 1:
+            local_width = param.shape[entry.tp_shard_dim]
+            lo = entry.tp_rank * local_width
+            hi = lo + local_width
+            src_slice = src[lo:hi, :] if entry.tp_shard_dim == 0 else src[:, lo:hi]
+        else:
+            src_slice = src
+        plan.append((param, src_slice, param))
+
+    if missing:
+        raise KeyError(
+            f"[frontier-init-adapter] {len(missing)} trainable adapter keys missing from {init_path}: "
+            f"{missing[:8]}{' ...' if len(missing) > 8 else ''}"
+        )
+    if mismatched:
+        raise ValueError(
+            f"[frontier-init-adapter] {len(mismatched)} adapter shape mismatches in {init_path}: "
+            f"{mismatched[:8]}{' ...' if len(mismatched) > 8 else ''}"
+        )
+
+    touched_params: list[torch.nn.Parameter] = []
+    seen_param_ids: set[int] = set()
+    with torch.no_grad():
+        for dst, src, owner in plan:
+            dst.copy_(src.to(dtype=dst.dtype, device=dst.device))
+            if id(owner) not in seen_param_ids:
+                seen_param_ids.add(id(owner))
+                touched_params.append(owner)
+        for owner in touched_params:
+            main_param = getattr(
+                owner, "main_param", None
+            )  # config-access-exempt: Megatron optimizer optional fp32 master
+            if main_param is not None and main_param.shape == owner.shape:
+                main_param.data.copy_(owner.data.to(dtype=main_param.dtype, device=main_param.device))
+    _enforce_slot_rank_padding(model_chunks, slots=slots)
+
+    logger.info(
+        "[frontier-init-adapter] Loaded %d canonical tensor slices for slots=%s from %s",
+        len(plan),
+        slots if slots is not None else "all",
+        init_path,
+    )
+    return len(plan)
+
+
+def _enforce_slot_rank_padding(model_chunks: Sequence[torch.nn.Module], *, slots: Sequence[int] | None) -> None:
+    """Preserve zero padding past active ``lora_rank`` when a Multi-LoRA slot is claimed below max rank."""
+    from miles.backends.megatron_utils.lora.native.modules.linear import iter_multi_lora_adapters
+
+    slot_filter = set(slots) if slots is not None else None
+    with torch.no_grad():
+        for multi_adapter in iter_multi_lora_adapters(model_chunks):
+            for slot_id, adapter in enumerate(multi_adapter.adapters):
+                if slot_filter is not None and slot_id not in slot_filter:
+                    continue
+                rank = multi_adapter.lora_ranks_by_slot[slot_id]
+                if rank >= multi_adapter.max_lora_rank:
+                    continue
+                for name, param in adapter.named_parameters():
+                    if name.endswith("_A"):
+                        param[..., rank:, :].zero_()
+                    elif name.endswith("_B"):
+                        param[..., rank:].zero_()
+
+
+def dump_canonical_init_adapter(
+    model_chunks: Sequence[torch.nn.Module],
+    path: str | Path,
+    *,
+    slots: Sequence[int] | None = None,
+    coords: dict[str, int] | None = None,
+) -> Path:
+    """Gather all canonical float32 CPU adapter tensors across EP/TP/PP onto rank 0 and save to ``path``."""
+    coords = coords if coords is not None else _read_parallel_coords()
+    entries = collect_canonical_adapter_entries(model_chunks, slots=slots, coords=coords)
+    local_tensors: dict[str, torch.Tensor] = {}
+
+    for entry in entries:
+        if entry.is_expert:
+            if entry.is_shared_outer:
+                if not _should_record_entry(entry, coords):
+                    continue
+                local_tensors[entry.canonical_key()] = (
+                    entry.param.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                )
+            else:
+                if not _should_record_entry(entry, coords):
+                    continue
+                cpu_3d = entry.param.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                for local_idx in range(entry.num_local_experts):
+                    e = entry.first_expert + local_idx
+                    local_tensors[entry.canonical_key(expert_idx=e)] = cpu_3d[local_idx].clone()
+        else:
+            if coords["dp_rank"] != 0 or coords["cp_rank"] != 0:
+                continue
+            full = _gather_full_tp_tensor(entry.param.detach(), entry)
+            if coords["tp_rank"] == 0:
+                local_tensors[entry.canonical_key()] = full.to(device="cpu", dtype=torch.float32).contiguous()
+
+    dst = Path(path)
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        rank = dist.get_rank()
+        gathered: list[dict[str, torch.Tensor]] | None = [None] * dist.get_world_size() if rank == 0 else None  # type: ignore[list-item]
+        dist.gather_object(local_tensors, gathered, dst=0)
+        if rank == 0:
+            merged: dict[str, torch.Tensor] = {}
+            assert gathered is not None
+            for part in gathered:
+                merged.update(part)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_suffix(dst.suffix + ".tmp")
+            torch.save(dict(sorted(merged.items())), tmp)
+            os.replace(tmp, dst)
+        dist.barrier()
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        torch.save(dict(sorted(local_tensors.items())), tmp)
+        os.replace(tmp, dst)
+    return dst
+
+
+def build_and_emit_canonical_adapter_manifest(
+    model_chunks: Sequence[torch.nn.Module],
+    out_path: str | Path | None = None,
+    *,
+    coords: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
+    """Build canonical cross-engine adapter manifest + init tensor sha256; write on rank 0 if ``out_path`` given."""
+    from miles.backends.megatron_utils.lora.native.modules.linear import (
+        iter_adapters,
+        iter_multi_lora_adapters,
+    )
+
+    coords = coords if coords is not None else _read_parallel_coords()
+    entries = collect_canonical_adapter_entries(model_chunks, coords=coords)
+
+    multi_adapters = list(iter_multi_lora_adapters(model_chunks))
+    local_meta: dict[str, Any] | None = None
+    if multi_adapters:
+        first = multi_adapters[0]
+        rank0 = int(first.lora_ranks_by_slot[0])
+        alpha0 = float(first.lora_alphas_by_slot[0])
+        if alpha0 <= 0.0:
+            alpha0 = float(first.context.lora.alpha)
+        local_meta = {
+            "n_adapters": len(first.adapters),
+            "lora_rank": rank0,
+            "lora_alpha": alpha0,
+        }
+    else:
+        singles = list(iter_adapters(model_chunks))
+        if singles:
+            first_single = singles[0]
+            local_meta = {
+                "n_adapters": 1,
+                "lora_rank": int(first_single.context.lora.rank),
+                "lora_alpha": float(first_single.context.lora.alpha),
+            }
+
+    local_model_dtype: str | None = None
+    local_grad_dtype: str | None = None
+    if entries:
+        p0 = entries[0].param
+        local_model_dtype = str(p0.dtype).replace("torch.", "")
+        mg = getattr(p0, "main_grad", None)  # config-access-exempt: Megatron DDP optional grad buffer view
+        if mg is not None:
+            local_grad_dtype = str(mg.dtype).replace("torch.", "")
+
+    # Deduplicated slot 0 schema entries (one per logical parameter across EP/TP/DP/CP; merged across PP).
+    local_slot0_schema: dict[str, list[int]] = {}
+    for entry in entries:
+        if entry.slot != 0:
+            continue
+        if entry.is_expert:
+            if coords["edp_rank"] == 0 and coords["ep_rank"] == 0 and coords["etp_rank"] == 0:
+                local_slot0_schema[entry.slot0_schema_key] = entry.global_shape
+        elif coords["dp_rank"] == 0 and coords["cp_rank"] == 0 and coords["tp_rank"] == 0:
+            local_slot0_schema[entry.slot0_schema_key] = entry.global_shape
+
+    # Deduplicated canonical init tensor hashes across ALL slots & global experts.
+    local_init_hashes: dict[str, str] = {}
+    for entry in entries:
+        if entry.is_expert:
+            if not _should_record_entry(entry, coords):
+                continue
+            if entry.is_shared_outer:
+                local_init_hashes[entry.canonical_key()] = _tensor_fp32_sha256(entry.param)
+            else:
+                cpu_3d = entry.param.detach().to(device="cpu", dtype=torch.float32).contiguous()
+                for local_idx in range(entry.num_local_experts):
+                    e = entry.first_expert + local_idx
+                    local_init_hashes[entry.canonical_key(expert_idx=e)] = hashlib.sha256(
+                        cpu_3d[local_idx].numpy().tobytes()
+                    ).hexdigest()
+        else:
+            if coords["dp_rank"] != 0 or coords["cp_rank"] != 0:
+                continue
+            full = _gather_full_tp_tensor(entry.param.detach(), entry)
+            if coords["tp_rank"] == 0:
+                local_init_hashes[entry.canonical_key()] = _tensor_fp32_sha256(full)
+
+    rank_payload = {
+        "meta": local_meta,
+        "model_dtype": local_model_dtype,
+        "grad_dtype": local_grad_dtype,
+        "slot0_schema": local_slot0_schema,
+        "init_hashes": local_init_hashes,
+    }
+
+    is_dist = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if is_dist else 0
+    if is_dist:
+        gathered: list[dict[str, Any]] | None = [None] * dist.get_world_size() if rank == 0 else None  # type: ignore[list-item]
+        dist.gather_object(rank_payload, gathered, dst=0)
+        if rank != 0:
+            dist.barrier()
+            return None
+        assert gathered is not None
+        payloads = gathered
+    else:
+        payloads = [rank_payload]
+
+    merged_meta: dict[str, Any] | None = None
+    model_dtype = "bfloat16"
+    grad_dtype = "float32"
+    merged_schema: dict[str, list[int]] = {}
+    merged_hashes: dict[str, str] = {}
+
+    for part in payloads:
+        if merged_meta is None and part["meta"] is not None:
+            merged_meta = part["meta"]
+        if part["model_dtype"] is not None:
+            model_dtype = part["model_dtype"]
+        if part["grad_dtype"] is not None:
+            grad_dtype = part["grad_dtype"]
+        for k, shape in part["slot0_schema"].items():
+            prev = merged_schema.get(k)
+            if prev is not None and prev != shape:
+                raise RuntimeError(f"[frontier-manifest] Conflicting shapes for {k}: {prev} vs {shape}")
+            merged_schema[k] = shape
+        for k, digest in part["init_hashes"].items():
+            prev_digest = merged_hashes.get(k)
+            if prev_digest is not None and prev_digest != digest:
+                raise RuntimeError(
+                    f"[frontier-manifest] Conflicting init hashes across replicas for {k}: {prev_digest} vs {digest}"
+                )
+            merged_hashes[k] = digest
+
+    if merged_meta is None:
+        if is_dist:
+            dist.barrier()
+        return None
+
+    slot0_parameters = [{"key": k, "shape": merged_schema[k]} for k in sorted(merged_schema)]
+    params_per_slot = int(sum(math.prod(item["shape"]) for item in slot0_parameters))
+    n_adapters = int(merged_meta["n_adapters"])
+    total_trainable = params_per_slot * n_adapters
+    train_unembed = any(item["key"].startswith("lm_head|") for item in slot0_parameters)
+
+    canonical_schema = {
+        "n_adapters": n_adapters,
+        "lora_rank": int(merged_meta["lora_rank"]),
+        "lora_alpha": float(merged_meta["lora_alpha"]),
+        "train_unembed": train_unembed,
+        "total_trainable_params": total_trainable,
+        "params_per_slot": params_per_slot,
+        "slot0_parameters": slot0_parameters,
+    }
+    schema_bytes = json.dumps(canonical_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    adapter_manifest_sha256 = hashlib.sha256(schema_bytes).hexdigest()[:16]
+
+    init_adapter_sha256 = (
+        hashlib.sha256(json.dumps(sorted(merged_hashes.items()), separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+        if merged_hashes
+        else None
+    )
+
+    manifest = {
+        "engine_type": "miles-megatron",
+        "model_dtype": model_dtype,
+        "master_dtype": "float32",
+        "grad_dtype": grad_dtype,
+        "n_adapters": n_adapters,
+        "lora_rank": canonical_schema["lora_rank"],
+        "lora_alpha": canonical_schema["lora_alpha"],
+        "train_unembed": train_unembed,
+        "params_per_slot": params_per_slot,
+        "total_trainable_params": total_trainable,
+        "adapter_manifest_sha256": adapter_manifest_sha256,
+        "init_adapter_sha256": init_adapter_sha256,
+        "canonical_schema": canonical_schema,
+    }
+
+    if out_path is not None:
+        dst = Path(out_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+        os.replace(tmp, dst)
+        logger.info(
+            "[frontier-manifest] Wrote %s (params_per_slot=%d, total=%d, schema_sha=%s, init_sha=%s)",
+            dst,
+            params_per_slot,
+            total_trainable,
+            adapter_manifest_sha256[:16],
+            init_adapter_sha256,
+        )
+
+    if is_dist:
+        dist.barrier()
+    return manifest
+
+
+def _resolve_manifest_path() -> Path | None:
+    explicit = os.environ.get("FRONTIER_ADAPTER_MANIFEST_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    probe_dir = os.environ.get("FRONTIER_SIGNAL_PROBE_DIR", "").strip()
+    if probe_dir:
+        return Path(probe_dir).parent / "adapter_manifest.json"
+    return None
+
+
+def maybe_load_frontier_init_adapter(
+    model_chunks: Sequence[torch.nn.Module],
+    *,
+    slots: Sequence[int] | None = None,
+) -> int:
+    """Opt-in canonical initial adapter loader gated by ``FRONTIER_INIT_ADAPTER_PATH``."""
+    raw_spec = os.environ.get("FRONTIER_INIT_ADAPTER_PATH", "").strip()
+    if not raw_spec:
+        return 0
+    return load_canonical_init_adapter(model_chunks, raw_spec, slots=slots)
+
+
+def maybe_emit_frontier_adapter_artifacts(
+    model_chunks: Sequence[torch.nn.Module],
+    *,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Emit canonical adapter manifest and/or dump init adapter once slots are initialized."""
+    manifest_path = _resolve_manifest_path()
+    dump_raw = os.environ.get("FRONTIER_DUMP_INIT_ADAPTER_PATH", "").strip()
+    dump_path = Path(dump_raw) if dump_raw else None
+    if manifest_path is None and dump_path is None:
+        return None
+    if not model_chunks:
+        return None
+
+    from miles.backends.megatron_utils.lora.native.modules.linear import iter_multi_lora_adapters
+
+    if not force:
+        first_multi = next(iter_multi_lora_adapters(model_chunks), None)
+        if first_multi is not None and not all(alpha > 0.0 for alpha in first_multi.lora_alphas_by_slot):
+            return None
+
+    emit_key = (id(model_chunks[0]), str(manifest_path or ""), str(dump_path or ""))
+    if emit_key in _EMITTED_MANIFEST_KEYS:
+        return None
+    _EMITTED_MANIFEST_KEYS.add(emit_key)
+
+    # All slots are initialized now; drop any cached init-adapter CPU dict before training starts.
+    _INIT_ADAPTER_CACHE.clear()
+
+    if dump_path is not None:
+        dump_canonical_init_adapter(model_chunks, dump_path)
+    if manifest_path is not None:
+        return build_and_emit_canonical_adapter_manifest(model_chunks, manifest_path)
+    return None
 
 
 def _resolve_param_grad(param: torch.nn.Parameter) -> torch.Tensor | None:
@@ -167,9 +1229,12 @@ class MultiLoRASlotSignalRecorder:
         self._dp_rank = 0
         self._edp_rank = 0
         self._tp_rank = 0
+        self._tp_size = 1
         self._cp_rank = 0
         self._pp_rank = 0
         self._ep_rank = 0
+        self._ep_size = 1
+        self._etp_rank = 0
         cum_step_env = os.environ.get("FRONTIER_SIGNAL_PROBE_CUM_STEP", "").strip()
         self._cum_step_target: int | None = int(cum_step_env) if cum_step_env.isdigit() else None
         self._slot_grad_sketches: dict[str, dict[str, torch.Tensor]] = {}
@@ -180,27 +1245,44 @@ class MultiLoRASlotSignalRecorder:
         self._init_parallel_coords()
 
     def _init_parallel_coords(self) -> None:
-        try:
-            from megatron.core import mpu
+        coords = _read_parallel_coords()
+        self._dp_rank = coords["dp_rank"]
+        self._cp_rank = coords["cp_rank"]
+        self._tp_rank = coords["tp_rank"]
+        self._tp_size = coords["tp_size"]
+        self._pp_rank = coords["pp_rank"]
+        self._ep_rank = coords["ep_rank"]
+        self._ep_size = coords["ep_size"]
+        self._edp_rank = coords["edp_rank"]
+        self._etp_rank = coords["etp_rank"]
 
-            self._dp_rank = mpu.get_data_parallel_rank(with_context_parallel=False)
-            self._cp_rank = mpu.get_context_parallel_rank()
-            self._tp_rank = mpu.get_tensor_model_parallel_rank()
-            self._pp_rank = mpu.get_pipeline_model_parallel_rank()
-            self._ep_rank = mpu.get_expert_model_parallel_rank()
-            self._edp_rank = mpu.get_expert_data_parallel_rank()
-        except Exception:  # noqa: BLE001
-            pass
+    def _coords(self) -> dict[str, int]:
+        return {
+            "dp_rank": self._dp_rank,
+            "edp_rank": self._edp_rank,
+            "tp_rank": self._tp_rank,
+            "tp_size": self._tp_size,
+            "cp_rank": self._cp_rank,
+            "pp_rank": self._pp_rank,
+            "ep_rank": self._ep_rank,
+            "ep_size": self._ep_size,
+            "etp_rank": self._etp_rank,
+        }
 
-    def _should_record_param(self, name: str) -> bool:
-        if "experts" in name and "shared_experts" not in name:
-            return self._edp_rank == 0
-        return self._dp_rank == 0 and self._cp_rank == 0
-
-    def _shard_tag(self, name: str) -> str:
-        if "experts" in name and "shared_experts" not in name:
-            return f"{name}|pp{self._pp_rank}|ep{self._ep_rank}|tp{self._tp_rank}"
-        return f"{name}|pp{self._pp_rank}|tp{self._tp_rank}"
+    def _should_record_param(self, name: str, param: torch.nn.Parameter | None = None) -> bool:
+        if param is not None and getattr(
+            param, "shared", False
+        ):  # config-access-exempt: Megatron DDP marks EP-replicated shared-outer factors with .shared
+            return False
+        if "experts" in name and "shared_expert" not in name:
+            is_shared_outer = param is not None and param.ndim == 2
+            if is_shared_outer:
+                return self._edp_rank == 0 and self._ep_rank == 0 and self._etp_rank == 0
+            return self._edp_rank == 0 and self._etp_rank == 0
+        is_tp_sharded = param is not None and bool(
+            getattr(param, "tensor_model_parallel", False)
+        )  # config-access-exempt: Megatron marks TP-sharded params with tensor_model_parallel
+        return self._dp_rank == 0 and self._cp_rank == 0 and (is_tp_sharded or self._tp_rank == 0)
 
     def capture_before_step(
         self,
@@ -215,11 +1297,15 @@ class MultiLoRASlotSignalRecorder:
         if not slots_to_sketch:
             return
 
-        param_names: dict[int, tuple[int, str]] = {}
+        coords = self._coords()
+        param_names: dict[int, str] = {}
+        entries_by_param_id: dict[int, CanonicalParamEntry] = {}
         if model_chunks is not None:
-            for chunk_idx, chunk in enumerate(model_chunks):
+            for chunk in model_chunks:
                 for name, param in chunk.named_parameters():
-                    param_names[id(param)] = (chunk_idx, name)
+                    param_names[id(param)] = name
+            for entry in collect_canonical_adapter_entries(model_chunks, slots=slots_to_sketch, coords=coords):
+                entries_by_param_id[id(entry.param)] = entry
 
         for slot in slots_to_sketch:
             opt = slot_optimizers[slot]
@@ -233,14 +1319,30 @@ class MultiLoRASlotSignalRecorder:
                 grad = _resolve_param_grad(param)
                 if grad is None:
                     continue
-                chunk_idx, name = param_names.get(id(param), (0, f"slot{slot}.param{idx}"))
-                if not self._should_record_param(name):
+                entry = entries_by_param_id.get(id(param))
+                if entry is not None:
+                    if not _should_record_entry(entry, coords):
+                        continue
+                    for key, slice_tensor, global_offset in entry.iter_logical_slices(grad):
+                        bucket = _classify_param_bucket(key)
+                        if bucket not in sketches:
+                            sketches[bucket] = torch.zeros(_SKETCH_DIM, dtype=torch.float64, device=grad.device)
+                            norms[bucket] = 0.0
+                        val_sq = _count_sketch_add_(
+                            sketches[bucket], slice_tensor, param_key=key, global_offset=global_offset
+                        )
+                        norms[bucket] += val_sq
+                        total_sq += val_sq
                     continue
-                bucket = _classify_param_bucket(name)
+
+                name = param_names.get(id(param), f"slot{slot}.param{idx}")
+                if not self._should_record_param(name, param):
+                    continue
+                key = canonical_adapter_key(name, param, slot)
+                bucket = _classify_param_bucket(key)
                 if bucket not in sketches:
                     sketches[bucket] = torch.zeros(_SKETCH_DIM, dtype=torch.float64, device=grad.device)
                     norms[bucket] = 0.0
-                key = f"slot{slot}.c{chunk_idx}.{self._shard_tag(name)}"
                 val_sq = _count_sketch_add_(sketches[bucket], grad, param_key=key)
                 norms[bucket] += val_sq
                 total_sq += val_sq
@@ -271,6 +1373,7 @@ class MultiLoRASlotSignalRecorder:
             "cp_rank": self._cp_rank,
             "pp_rank": self._pp_rank,
             "ep_rank": self._ep_rank,
+            "sketch_key_format": "canonical_v1",
             "slot_grad_norm_sq_step0": self._slot_grad_norm_sq,
             "slot_grad_total_norm_step0": self._slot_grad_total_norm,
             "slot_grad_sketches_step0": {

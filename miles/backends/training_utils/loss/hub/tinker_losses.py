@@ -164,8 +164,12 @@ def importance_sampling_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
-        per_datum_losses.append(-(ratio * _as_tensor_like(advantage, log_prob) * mask).sum())
+        mask_bool = mask != 0
+        zeros = torch.zeros_like(log_prob)
+        safe_diff = torch.where(mask_bool, log_prob - _as_tensor_like(sampling_log_prob, log_prob), zeros)
+        ratio = torch.exp(safe_diff)
+        advantages = torch.where(mask_bool, _as_tensor_like(advantage, log_prob), zeros)
+        per_datum_losses.append(-torch.where(mask_bool, ratio * advantages * mask, zeros).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
@@ -187,10 +191,13 @@ def ppo_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
-        advantages = _as_tensor_like(advantage, log_prob)
+        mask_bool = mask != 0
+        zeros = torch.zeros_like(log_prob)
+        safe_diff = torch.where(mask_bool, log_prob - _as_tensor_like(sampling_log_prob, log_prob), zeros)
+        ratio = torch.exp(safe_diff)
+        advantages = torch.where(mask_bool, _as_tensor_like(advantage, log_prob), zeros)
         objective = torch.minimum(ratio * advantages, torch.clamp(ratio, clip_low, clip_high) * advantages)
-        per_datum_losses.append(-(objective * mask).sum())
+        per_datum_losses.append(-torch.where(mask_bool, objective * mask, zeros).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
@@ -212,9 +219,13 @@ def cispo_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
+        mask_bool = mask != 0
+        zeros = torch.zeros_like(log_prob)
+        safe_diff = torch.where(mask_bool, log_prob - _as_tensor_like(sampling_log_prob, log_prob), zeros)
+        ratio = torch.exp(safe_diff)
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
-        per_datum_losses.append(-(coefficient * log_prob * _as_tensor_like(advantage, log_prob) * mask).sum())
+        advantages = torch.where(mask_bool, _as_tensor_like(advantage, log_prob), zeros)
+        per_datum_losses.append(-torch.where(mask_bool, coefficient * log_prob * advantages * mask, zeros).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
@@ -235,9 +246,12 @@ def dro_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        divergence = log_prob - _as_tensor_like(sampling_log_prob, log_prob)
-        objective = log_prob * _as_tensor_like(advantage, log_prob) - 0.5 * beta * divergence**2
-        per_datum_losses.append(-(objective * mask).sum())
+        mask_bool = mask != 0
+        zeros = torch.zeros_like(log_prob)
+        divergence = torch.where(mask_bool, log_prob - _as_tensor_like(sampling_log_prob, log_prob), zeros)
+        advantages = torch.where(mask_bool, _as_tensor_like(advantage, log_prob), zeros)
+        objective = log_prob * advantages - 0.5 * beta * divergence**2
+        per_datum_losses.append(-torch.where(mask_bool, objective * mask, zeros).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 

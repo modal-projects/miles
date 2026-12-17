@@ -14,6 +14,7 @@ from itertools import accumulate
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.utils import unwrap_model
 
@@ -27,6 +28,40 @@ class LMHeadContext:
     output_layer: torch.nn.Module | None = None
     output_weight: torch.Tensor | None = None  # the shared embedding when tied; None: the layer's own weight
     scale_logits: Callable[[torch.Tensor], torch.Tensor] | None = None  # GPTModel's MuP output scaling
+
+    @property
+    def tile_sync_group(self) -> dist.ProcessGroup | None:
+        """Process group whose ranks must execute the same number of LM-head projection tiles.
+
+        When GTP weight rematerialization shards the output layer's weight across ranks (which can
+        span CP/DP ranks with unequal response counts), every tile triggers a GTP weight all-gather
+        in forward and checkpointed backward. Synchronizing tile counts across the weight-remat
+        group keeps all peers in collective lockstep.
+        """
+        if self.output_layer is None:
+            return None
+        base_layer = _base_output_layer(self.output_layer)
+        weight = (
+            self.output_weight
+            if self.output_weight is not None
+            else getattr(base_layer, "weight", None)  # config-access-exempt: nn.Module weight attribute
+        )
+        is_gtp_weight = weight is not None and bool(
+            getattr(weight, "is_gtp_weight_remat", False)
+        )  # config-access-exempt: Megatron GTPShardedParam marker attribute
+        if is_gtp_weight:
+            group = getattr(
+                weight, "group", None
+            )  # config-access-exempt: Megatron GTPShardedParam remat ProcessGroup
+            if group is not None:
+                return group
+        if is_gtp_weight or (
+            getattr(base_layer, "gtp_remat_size", 1) > 1
+        ):  # config-access-exempt: Megatron ColumnParallelLinear GTP weight-remat shard count
+            from megatron.core import parallel_state as mpu
+
+            return mpu.get_gtp_weight_remat_group(check_initialized=False)
+        return None
 
     def project(self, hidden_rows: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
         """``[n, h]`` rows, whole on every TP rank, to this rank's ``[n, V / TP]`` logits; called once per tile
