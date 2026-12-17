@@ -657,13 +657,16 @@ def get_data_iterator(
             )
 
         if vpp_size > 1:
-            # Megatron's interleaved schedule takes micro-batches in groups of microbatch_group_size_per_vp_stage.
-            # Round up: rounding down packs above the token cap and can leave fewer than one group.
-            mb_group = microbatch_group_size_per_vp_stage
-            num_microbatches = torch.clamp(
-                (num_microbatches + mb_group - 1) // mb_group * mb_group,
-                max=max(num_local_gbs // mb_group * mb_group, 1),
-            )
+            # VPP requires num_microbatches to be a multiple of microbatch_group_size_per_vp_stage.
+            # Round UP (ceil) so each microbatch stays within max_tokens_per_gpu rather than
+            # flooring down and risking OOM, capped at the largest valid multiple <= num_local_gbs.
+            group_size = microbatch_group_size_per_vp_stage
+            if num_local_gbs >= group_size:
+                rounded_up = ((num_microbatches + group_size - 1) // group_size) * group_size
+                max_valid = (num_local_gbs // group_size) * group_size
+                num_microbatches = torch.clamp(rounded_up, min=group_size, max=max_valid)
+            else:
+                num_microbatches = torch.clamp(num_microbatches, min=1, max=max(1, num_local_gbs))
 
         num_microbatches = num_microbatches.tolist()
 
