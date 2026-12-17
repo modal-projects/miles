@@ -14,6 +14,7 @@ Opt-in generations (selected via MILES_CUTEDSL_MULTILORA_GEN):
 
 from __future__ import annotations
 
+import logging
 import os
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 from miles.kernels.lora.cutedsl_multilora import (
     MoETileTable,
@@ -49,6 +52,12 @@ def active_generation() -> str | None:
     if gen not in SUPPORTED_GENERATIONS:
         raise ValueError(f"Unknown multi-LoRA CuTeDSL generation: {gen!r}")
     return gen
+
+
+def is_cutedsl_dense_active() -> bool:
+    """True when CuTeDSL multi-LoRA owns dense projection wrapping (gen2+)."""
+    gen = active_generation()
+    return gen in ("gen2_cutedsl_full", "gen3_cutedsl_hc_tf32", "gen4_cutedsl_system")
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +646,8 @@ def _install_cutedsl_expert_lora(
         skip_reason = f"branches={fc1_adapter.adapters[0].branches}"
     elif fc1_adapter.context.lora.dropout:
         skip_reason = "dropout>0"
-    elif fc1_adapter.context.lora.rank not in (32, 64):
+    elif fc1_adapter.context.lora.rank != 32:
+        # The fused gate/up FC1 kernels support rank 32 only.
         skip_reason = f"rank={fc1_adapter.context.lora.rank}"
     elif fc1.weight0.dtype != torch.bfloat16:
         skip_reason = f"dtype={fc1.weight0.dtype}"
@@ -755,6 +765,11 @@ def _install_cutedsl_expert_lora(
 # ---------------------------------------------------------------------------
 
 
+def _fused_gate_up(rank: int, branch_widths: tuple[int, ...], out_perm: torch.Tensor | None) -> bool:
+    """The fused gate/up kernels support rank 32 only; other ranks take the chunked path."""
+    return rank == 32 and len(branch_widths) == 2 and out_perm is None and branch_widths[0] == branch_widths[1]
+
+
 class _CuTeDenseAdd(torch.autograd.Function):
     """Fused multi-slot dense LoRA adding directly IN-PLACE into base `out` via CuTeDSL SM100.
 
@@ -830,7 +845,7 @@ class _CuTeDenseAdd(torch.autograd.Function):
                 scales=scales,
             )
             ctx.save_for_backward(x_rows, z, a_cat, b_cat, scales)
-        elif num_branches == 2 and out_perm is None and branch_widths[0] == branch_widths[1]:
+        elif _fused_gate_up(R, branch_widths, out_perm):
             # Shared-expert FC1 (gate + up): ONE single split_gate_up ExpandAdd launch!
             b_cat = torch.stack(
                 [
@@ -925,7 +940,7 @@ class _CuTeDenseAdd(torch.autograd.Function):
             cute_tile_expand_add_(dz, a_cat.view(S * R, K), dx, table, k=R, w_major="MN", scales=None)
             dA_list = [dA[s, 0].contiguous() for s in range(S)]
             dB_list = [dB[s, 0].contiguous() for s in range(S)]
-        elif num_branches == 2 and out_perm is None and branch_widths[0] == branch_widths[1]:
+        elif _fused_gate_up(R, branch_widths, out_perm):
             inter = branch_widths[0]
             b_g = b_saved[:, :inter, :].contiguous()
             b_u = b_saved[:, inter:, :].contiguous()
@@ -1298,6 +1313,12 @@ def install_miles_patches(gen: str) -> None:
     if gen in ("gen3_cutedsl_hc_tf32", "gen4_cutedsl_system"):
         _patch_hc_tf32_and_frozen_skip()
 
+    logger.info(
+        "[cutedsl-multilora] Installed pre-init dispatch hooks: generation=%s dense=%s expert_overlap_chunks=%d",
+        gen,
+        gen in ("gen2_cutedsl_full", "gen3_cutedsl_hc_tf32", "gen4_cutedsl_system"),
+        overlap_chunks,
+    )
     print(f"[spindle-cutedsl] Installed pre-init patches for generation={gen}", flush=True)
 
 
@@ -1309,6 +1330,14 @@ def install_post_init(actor: Any, gen: str) -> None:
         # re-assert TF32 after init just like DeepSeek-V4 does on attention construction.
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+    logger.info(
+        "[cutedsl-multilora] Post-init dispatch ready: generation=%s patched=%s allow_tf32=%s "
+        "CUDA_DEVICE_MAX_CONNECTIONS=%s",
+        gen,
+        dict(_PATCH_COUNTS),
+        torch.backends.cuda.matmul.allow_tf32,
+        os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS"),
+    )
     print(
         f"[spindle-cutedsl] Post-init ready (gen={gen}, "
         f"patched={dict(_PATCH_COUNTS)}, "
