@@ -71,6 +71,13 @@ def gdn_kernel(backend: str):
             ) from exc
         return chunk_gated_delta_rule
 
+    if backend == "cake":
+        try:
+            from miles_ext_kernels.cake.gdn import chunk_gated_delta_rule
+        except ImportError as exc:
+            raise ImportError("GDN backend 'cake' requires miles-ext-kernels (--use-miles-ext-kernels).") from exc
+        return chunk_gated_delta_rule
+
     raise ValueError(f"Unsupported GDN backend: {backend}")
 
 
@@ -91,8 +98,8 @@ def kda_kernel():
 def gdn_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, backend, cu_seqlens, cp_context):
     """q/k ``[b, s, G, hk]``, v ``[b, s, H, hv]`` (fla groups value heads per key head), decay ``[b, s, H]``
     -> ``[b, s, H, hv]``."""
-    if cp_context is not None and backend != "fla":
-        raise NotImplementedError(f"GDN context parallelism requires the 'fla' backend, got {backend!r}.")
+    if cp_context is not None and backend not in ("fla", "cake"):
+        raise NotImplementedError(f"GDN context parallelism requires the 'fla' or 'cake' backend, got {backend!r}.")
     beta = beta_logits.sigmoid()
     g = -A_log.float().exp() * F.softplus(decay.float() + dt_bias)
     if backend == "flashqla":
@@ -115,6 +122,24 @@ def gdn_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, backend, cu_s
 def kda_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, gate_lower_bound, cu_seqlens, cp_context):
     """q/k ``[b, s, H, hk]``, v ``[b, s, H, hv]``, decay ``[b, s, H * hv]`` (the low-rank forget gate,
     gated inside the kernel) -> ``[b, s, H, hv]``."""
+    from megatron.training.global_vars import get_args
+
+    if cp_context is None and get_args().linear_attention_backend == "cake":
+        from miles_ext_kernels.cake.kda import chunk_kda as cake_chunk_kda
+
+        return cake_chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=decay.reshape(v.shape),
+            beta=beta_logits.float().sigmoid(),
+            cu_seqlens=cu_seqlens,
+            use_gate_in_kernel=True,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=gate_lower_bound,
+            use_qk_l2norm_in_kernel=True,
+        )
     boundaries = {"cp_context": cp_context} if cp_context is not None else {"cu_seqlens": cu_seqlens}
     out, _ = kda_kernel()(
         q=q,
