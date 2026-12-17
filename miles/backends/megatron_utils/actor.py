@@ -259,7 +259,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
         verify_megatron_parallel_state(self.model)
         # After the hybrid-CP setup above, which decides whether those layers read the contiguous layout.
-        verify_allgather_cp_support(self.model, allgather_cp=args.allgather_cp)
+        verify_allgather_cp_support(
+            self.model,
+            allgather_cp=args.allgather_cp,
+            allow_cp_layout_conversion=(args.qkv_format == "thd"),
+        )
 
         self._asleep = False
         self._grad_buffer_paused = False

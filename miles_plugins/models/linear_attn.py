@@ -33,11 +33,20 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    make_sharded_tensors_for_checkpoint,
+    precision_aware_checkpoint,
+)
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import LinearAttnHeads
-from miles_plugins.models.cp_utils import build_fla_cp_context, packed_shard_to_zigzag, zigzag_to_packed_shard
+from miles_plugins.models.cp_utils import (
+    build_fla_cp_context,
+    packed_shard_adapter_token_counts,
+    packed_shard_to_zigzag,
+    zigzag_to_packed_shard,
+)
 
 try:
     from fla.modules import FusedRMSNormGated
@@ -543,12 +552,56 @@ class LinearAttentionLayer(MegatronModule):
         self.allgather_cp = allgather_cp
         self.input_layernorm = input_layernorm
         self.linear_attn = linear_attn
+        self.checkpoint_core_attention = (
+            config.recompute_granularity == "selective" and "core_attn" in (config.recompute_modules or ())
+        )
         for param in self.input_layernorm.parameters():
             param.sequence_parallel = self.sequence_parallel
 
     @property
     def supports_allgather_cp(self) -> bool:
         return self.allgather_cp
+
+    @property
+    def cp_input_layout(self) -> str:
+        """Tell MCore #9599 ``TransformerLayer`` which CP layout this mixer consumes."""
+        return "contiguous" if self.allgather_cp else "zigzag"
+
+    def _packed_shard_multi_lora_routing(
+        self,
+        packed_seq_params: PackedSeqParams | None,
+        global_cu_seqlens: torch.Tensor,
+        *,
+        local_len: int,
+        current_routing: tuple[int, ...],
+    ) -> tuple[int, ...]:
+        """Derive per-slot token counts for this CP rank's contiguous packed shard after ``zigzag_to_packed_shard``."""
+        adapter_slots = getattr(
+            packed_seq_params, "adapter_slots_host", None
+        )  # config-access-exempt: PackedSeqParamsWithHostCuSeqlens carries optional Multi-LoRA host metadata
+        n_adapters = getattr(
+            packed_seq_params, "n_adapters", None
+        )  # config-access-exempt: PackedSeqParamsWithHostCuSeqlens carries optional Multi-LoRA host metadata
+        if adapter_slots is None:
+            active_slots = [slot for slot, count in enumerate(current_routing) if count]
+            if len(active_slots) <= 1:
+                return current_routing
+            raise ValueError(
+                "Zigzag CP with Multi-LoRA on LinearAttentionLayer requires adapter_slots_host on packed_seq_params "
+                "so packed-shard token ownership can be derived after zigzag_to_packed_shard."
+            )
+        cu_seqlens_host = getattr(
+            packed_seq_params, "cu_seqlens_host", None
+        )  # config-access-exempt: PackedSeqParamsWithHostCuSeqlens carries host copy of cu_seqlens_q
+        if cu_seqlens_host is None:
+            cu_seqlens_host = tuple(global_cu_seqlens.tolist())
+        return packed_shard_adapter_token_counts(
+            cu_seqlens_host,
+            adapter_slots,
+            len(current_routing) if n_adapters is None else n_adapters,
+            cp_rank=self.cp_group.rank(),
+            local_len=local_len,
+        )
 
     def _global_cu_seqlens(self, hidden_states, packed_seq_params):
         if packed_seq_params is not None and packed_seq_params.cu_seqlens_q is not None:
@@ -589,7 +642,53 @@ class LinearAttentionLayer(MegatronModule):
             )
             cu_seqlens = cp_context.cu_seqlens
 
-        core = self.linear_attn(x.transpose(0, 1), cu_seqlens, cp_context).transpose(0, 1)
+        capture_routing = getattr(
+            self.linear_attn, "_capture_multi_lora_routing", None
+        )  # config-access-exempt: optional multi-LoRA GDN recompute/CP routing snapshot hook
+        restore_routing = getattr(
+            self.linear_attn, "_restore_multi_lora_routing", None
+        )  # config-access-exempt: optional multi-LoRA GDN recompute/CP routing restore hook
+        packed_routing = None
+        if relayout and capture_routing is not None and restore_routing is not None:
+            current_routing = capture_routing()
+            if current_routing is not None:
+                packed_routing = self._packed_shard_multi_lora_routing(
+                    packed_seq_params,
+                    global_cu_seqlens,
+                    local_len=x.shape[0],
+                    current_routing=current_routing,
+                )
+
+        if self.checkpoint_core_attention and self.training and torch.is_grad_enabled():
+            saved_routing = (
+                packed_routing
+                if packed_routing is not None
+                else (capture_routing() if capture_routing is not None else None)
+            )
+
+            def _run_linear_attn(inp):
+                if restore_routing is not None and saved_routing is not None:
+                    prev_routing = restore_routing(saved_routing)
+                    try:
+                        return self.linear_attn(inp.transpose(0, 1), cu_seqlens, cp_context).transpose(0, 1)
+                    finally:
+                        restore_routing(prev_routing)
+                return self.linear_attn(inp.transpose(0, 1), cu_seqlens, cp_context).transpose(0, 1)
+
+            core = precision_aware_checkpoint(
+                _run_linear_attn,
+                self.config,
+                self.tp_group,
+                x,
+            )
+        elif packed_routing is not None:
+            prev_routing = restore_routing(packed_routing)
+            try:
+                core = self.linear_attn(x.transpose(0, 1), cu_seqlens, cp_context).transpose(0, 1)
+            finally:
+                restore_routing(prev_routing)
+        else:
+            core = self.linear_attn(x.transpose(0, 1), cu_seqlens, cp_context).transpose(0, 1)
 
         if relayout:
             core = packed_shard_to_zigzag(core, global_cu_seqlens, self.cp_group, self.cp_group.rank(), self.cp_size)

@@ -381,6 +381,9 @@ def get_batch(
             counts[slot] += length
         counts[adapter_slots[-1]] += total_tokens - counts.sum().item()
         batch["adapter_token_counts"] = counts
+        if qkv_format == "thd":
+            batch["adapter_slots_host"] = tuple(int(slot) for slot in adapter_slots)
+            batch["n_adapters"] = int(n_adapters)
 
     batch["tokens"] = tokens
 

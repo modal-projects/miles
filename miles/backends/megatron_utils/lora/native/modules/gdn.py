@@ -94,4 +94,17 @@ def attach_projection_delta(gdn: nn.Module, adapter: LoRAGDNInProj | NativeMulti
         )
 
     gdn.project = project
+    if isinstance(adapter, NativeMultiLoRAAdapter):
+
+        def _capture_routing() -> tuple[int, ...] | None:
+            saved = adapter.token_counts_by_slot
+            return tuple(saved) if saved is not None else None
+
+        def _restore_routing(saved: tuple[int, ...] | list[int] | None) -> tuple[int, ...] | None:
+            prev = adapter.token_counts_by_slot
+            adapter.token_counts_by_slot = tuple(saved) if saved is not None else None
+            return prev
+
+        gdn._capture_multi_lora_routing = _capture_routing
+        gdn._restore_multi_lora_routing = _restore_routing
     adapter.bind_host(gdn)

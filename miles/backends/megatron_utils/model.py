@@ -81,7 +81,7 @@ from .lora.utils import (
 )
 from .model_provider import get_model_provider_func
 from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
-from .parallel import get_packed_seq_params
+from .parallel import get_packed_seq_params, model_needs_cp_layout_views
 
 logger = logging.getLogger(__name__)
 
@@ -460,7 +460,9 @@ def forward_only(
         )
         unconcat_tokens = batch["unconcat_tokens"]
         tokens = batch["tokens"]
-        packed_seq_params = get_packed_seq_params(batch, args)
+        packed_seq_params = get_packed_seq_params(
+            batch, args, needs_cp_layout_views=model_needs_cp_layout_views(model_chunks)
+        )
         total_lengths = batch["total_lengths"]
         response_lengths = batch["response_lengths"]
         rollout_sampling_mask = get_rollout_sampling_masks(batch) if use_rollout_sampling_mask else None
@@ -639,7 +641,9 @@ def run_forward_backward_pass(
                 position_ids=batch.get("position_ids"),
                 attention_mask=None,
                 labels=None,
-                packed_seq_params=get_packed_seq_params(batch, args),
+                packed_seq_params=get_packed_seq_params(
+                    batch, args, needs_cp_layout_views=model_needs_cp_layout_views(model_chunks)
+                ),
                 loss_mask=batch["input_loss_masks"],
                 **lm_head_kwargs,
             )
@@ -651,7 +655,9 @@ def run_forward_backward_pass(
                 "position_ids": batch.get("position_ids"),
                 "attention_mask": None,
                 "labels": None,
-                "packed_seq_params": get_packed_seq_params(batch, args),
+                "packed_seq_params": get_packed_seq_params(
+                    batch, args, needs_cp_layout_views=model_needs_cp_layout_views(model_chunks)
+                ),
                 # Aligned with input_ids. With labels=None, Megatron derives the MTP labels
                 # from input_ids and shifts this mask itself; without MTP it never reads it.
                 "loss_mask": batch["input_loss_masks"],

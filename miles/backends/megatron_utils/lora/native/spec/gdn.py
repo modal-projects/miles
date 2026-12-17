@@ -63,7 +63,6 @@ class Qwen35GDNSpec:
         )
         count = 0
         if active:
-            L.assert_no_slots_under_cp_relayout(context)
             adapter = build_adapter(
                 lambda slot_context: LoRAGDNInProj(
                     hf_prefix=hf_prefix, gdn=gdn, context=slot_context, projections=active
