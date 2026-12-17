@@ -75,6 +75,12 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3_8_next_to_hf(args, name, param)
     elif "qwen3_5" in model_name or "qwen3_6" in model_name:
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
+        if "textconfig" in model_name:
+            # Text-only checkpoints keep the decoder under model., not model.language_model.
+            converted_named_tensors = [
+                (hf_name.replace("model.language_model.", "model.", 1), tensor)
+                for hf_name, tensor in converted_named_tensors
+            ]
     elif "qwen2" in model_name or "qwen3" in model_name:
         converted_named_tensors = convert_qwen2_to_hf(args.backend, name, param)
     elif "deepseekv41" in model_name:

@@ -193,6 +193,9 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "glm4_moe": gqa_moe,
         "qwen3_5": qwen3_5,
         "qwen3_5_moe": qwen3_5_moe,
+        # text-only checkpoints (Qwen3_5ForCausalLM) with a flat config
+        "qwen3_5_text": qwen3_5,
+        "qwen3_5_moe_text": qwen3_5_moe,
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5_moe,
         "qwen3_next": replace(hybrid, experts=HFGroupedExpertsSpec()),

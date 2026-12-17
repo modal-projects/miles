@@ -1,8 +1,9 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-from miles.utils.megatron_bridge_utils import apply_dsa_backend_args
+from miles.utils.megatron_bridge_utils import apply_dsa_backend_args, apply_training_precision
 
 
 @pytest.mark.parametrize(
@@ -30,3 +31,13 @@ def test_attention_capable_bridge_provider_preserves_separate_attention_selectio
 
     assert provider.dsa_attention_backend == "tilelang"
     assert provider.dsa_kernel_backend == "original"
+
+
+def test_fp32_checkpoint_trains_in_the_args_precision() -> None:
+    """Bridge reads bf16 off the checkpoint's torch_dtype; an fp32 save must still build a bf16 model."""
+    provider = SimpleNamespace(bf16=False, fp16=False, params_dtype=torch.float32)
+    args = SimpleNamespace(backend=SimpleNamespace(bf16=True, fp16=False))
+
+    apply_training_precision(provider, args)
+
+    assert (provider.bf16, provider.fp16, provider.params_dtype) == (True, False, torch.bfloat16)

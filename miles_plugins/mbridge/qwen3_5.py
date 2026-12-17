@@ -27,6 +27,8 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
     ``_mtp_experts_fused()`` autodetects from the safetensor index.
     """
 
+    _HF_PREFIX = "model.language_model."
+
     # the head-sharded layer holds these group-major; HF keeps them flat
     _GDN_GROUP_MAJOR = (
         "self_attention.linear_attn.in_proj_qkv.weight",
@@ -245,7 +247,7 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
         )  # config-access-exempt: checkpoint IO implementations may omit the tensor index
         if not index:
             return True
-        fused = any("model.language_model.layers." in k and k.endswith("mlp.experts.gate_up_proj") for k in index)
+        fused = any(k.startswith(f"{self._HF_PREFIX}layers.") and k.endswith("mlp.experts.gate_up_proj") for k in index)
         self._experts_fused_cached = fused
         return fused
 
@@ -487,3 +489,19 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
                 base_kwargs["ffn_hidden_size"] = text_config.shared_expert_intermediate_size
 
         return self._build_base_config(**base_kwargs)
+
+
+@register_model(["qwen3_5_text", "qwen3_5_moe_text"])
+class Qwen3_5TextBridge(Qwen3_5Bridge):
+    """Text-only Qwen3.5 checkpoints (``Qwen3_5ForCausalLM``): flat config, decoder under ``model.``."""
+
+    _HF_PREFIX = "model."
+    _DIRECT_MAPPING = {
+        mcore: hf.replace(Qwen3_5Bridge._HF_PREFIX, "model.", 1) for mcore, hf in Qwen3_5Bridge._DIRECT_MAPPING.items()
+    }
+
+    def _weight_name_mapping_mcore_to_hf(self, mcore_weights_name: str) -> list[str]:
+        return [
+            name.replace(Qwen3_5Bridge._HF_PREFIX, self._HF_PREFIX, 1)
+            for name in super()._weight_name_mapping_mcore_to_hf(mcore_weights_name)
+        ]
