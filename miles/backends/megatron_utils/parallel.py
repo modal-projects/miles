@@ -24,13 +24,15 @@ def create_megatron_parallel_state(
     tp_dp_cp_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
 
     def _create_intra_dp(with_context_parallel: bool):
+        group = mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
+        gloo_group = mpu.get_data_parallel_group_gloo(
+            with_context_parallel=with_context_parallel, check_initialized=False
+        )
         return GroupInfo(
             rank=mpu.get_data_parallel_rank(with_context_parallel=with_context_parallel),
             size=mpu.get_data_parallel_world_size(with_context_parallel=with_context_parallel),
-            group=mpu.get_data_parallel_group(with_context_parallel=with_context_parallel),
-            gloo_group=mpu.get_data_parallel_group_gloo(
-                with_context_parallel=with_context_parallel, check_initialized=False
-            ),
+            group=group,
+            gloo_group=gloo_group if gloo_group is not None else group,
         )
 
     return ParallelState(
