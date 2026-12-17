@@ -263,6 +263,16 @@ def test_kimi_k3_narrowed_a_log_preserves_hf_tail(tmp_path, single_rank, monkeyp
     assert torch.equal(protocol._next_snapshot[name], expected)
     assert protocol._host_tail_bytes == hf_tensor.nbytes - updated_heads.nbytes
 
+    # GPU_DELTA_KEEP_HF_BASE=0 sets _hf_snapshot=None; narrowed A_log must still copy the tail from _snapshot.
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
+    no_hf_base = make_protocol()
+    no_hf_base._capture_baseline(updated_buckets)
+    no_hf_base._seen.clear()
+    no_hf_base._staging_stream = torch.cuda.Stream()
+    no_hf_base.send_bucket(next(updated_buckets(True)))
+    assert no_hf_base._hf_snapshot is None
+    assert torch.equal(no_hf_base._next_snapshot[name], expected)
+
 
 @pytest.mark.parametrize("duplicate_owner", [False, True])
 def test_pipeline_stage_inventory_requires_unique_owners_before_baseline_declaration(
