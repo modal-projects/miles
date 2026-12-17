@@ -27,11 +27,20 @@ def _grouped_linear(inputs: torch.Tensor, weights: torch.Tensor, tokens_per_expe
     return torch.cat([F.linear(segment, weights[idx]) for idx, segment in enumerate(segments)], dim=0)
 
 
-def _mark_expert_param(parameter: nn.Parameter, reference: torch.Tensor) -> nn.Parameter:
+def _mark_expert_param(
+    parameter: nn.Parameter, reference: torch.Tensor, *, is_ep: bool = False, replicated: bool = False
+) -> nn.Parameter:
     # reduced over the group MCore reduces the expert weight over, which spans the TP ranks once EP > 1 or ETP != TP
-    parameter.allreduce = getattr(
-        reference, "allreduce", True
-    )  # config-access-exempt: Megatron's DDP reads allreduce with this default
+    parameter.allreduce = (
+        False
+        if is_ep
+        else getattr(
+            reference, "allreduce", True
+        )  # config-access-exempt: Megatron's DDP reads allreduce with this default
+    )
+    if is_ep and replicated:
+        # Megatron's grad norm skips params marked shared, so only EP rank 0 counts the replica.
+        parameter.shared = _ep_rank() != 0
     return parameter
 
 
@@ -82,12 +91,16 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
                         grad_sum_group=ep_group,
                     ),
                     reference,
+                    is_ep=is_ep,
+                    replicated=self.shared_outer,
                 ),
             )
             self.register_parameter(
                 f"{branch}_B",
                 _mark_expert_param(
-                    new_lora_b_parameter(reference, (num_local_experts, moe_intermediate, rank)), reference
+                    new_lora_b_parameter(reference, (num_local_experts, moe_intermediate, rank)),
+                    reference,
+                    is_ep=is_ep,
                 ),
             )
 
@@ -187,6 +200,7 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
                     seed=context.lora.seed,
                 ),
                 reference,
+                is_ep=is_ep,
             ),
         )
         self.register_parameter(
@@ -198,6 +212,8 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
                     grad_sum_group=ep_group,
                 ),
                 reference,
+                is_ep=is_ep,
+                replicated=self.shared_outer,
             ),
         )
 
@@ -278,11 +294,14 @@ class LoRAPerExpertLinear(NativeLoRAAdapter):
                     seed=context.lora.seed,
                 ),
                 reference,
+                is_ep=is_ep,
             ),
         )
         self.register_parameter(
             "lora_B",
-            _mark_expert_param(new_lora_b_parameter(reference, (num_local_experts, out_features, rank)), reference),
+            _mark_expert_param(
+                new_lora_b_parameter(reference, (num_local_experts, out_features, rank)), reference, is_ep=is_ep
+            ),
         )
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
