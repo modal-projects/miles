@@ -92,6 +92,69 @@ def test_project_casts_fp32_hidden_rows_to_output_weight_dtype():
     torch.testing.assert_close(out, expected)
 
 
+def test_project_routes_selected_rows_to_their_multi_lora_slots():
+    class MultiLoRAOutput(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.to_wrap = SimpleNamespace(
+                sequence_parallel=False, config=SimpleNamespace(tensor_model_parallel_size=1)
+            )
+            self.tokens_per_adapter_splits = (3, 4, 2)
+            self.biases = torch.nn.Parameter(torch.arange(3.0).unsqueeze(1))
+
+        def forward(self, x, weight=None, runtime_gather_output=None):
+            slot_bias = torch.cat([self.biases[i].expand(n, 1) for i, n in enumerate(self.tokens_per_adapter_splits)])
+            return x + slot_bias.unsqueeze(1), None
+
+    layer = MultiLoRAOutput()
+    context = LMHeadContext(output_layer=layer)
+    selected = torch.tensor([1, 2, 4, 7, 8])
+    output = context.project(torch.ones(5, 1), selected)
+    torch.testing.assert_close(output[:, 0], torch.tensor([1.0, 1.0, 2.0, 3.0, 3.0]))
+    output.sum().backward()
+    torch.testing.assert_close(layer.biases.grad[:, 0], torch.tensor([2.0, 1.0, 2.0]))
+    assert layer.tokens_per_adapter_splits == (3, 4, 2)
+
+
+def test_project_routes_selected_rows_to_native_multi_lora_slots():
+    class NativeMultiLoRAOutput(torch.nn.Module):
+        sequence_parallel = False
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1, 1))
+            self._native_lora_adapter = SimpleNamespace(token_counts_by_slot=(3, 4, 2))
+            self.biases = torch.nn.Parameter(torch.arange(3.0).unsqueeze(1))
+
+        def forward(self, x, weight=None, runtime_gather_output=None):
+            counts = self._native_lora_adapter.token_counts_by_slot
+            slot_bias = (
+                torch.cat([self.biases[i].expand(n, 1) for i, n in enumerate(counts)])
+                if sum(counts)
+                else self.biases[:0]
+            )
+            return x + slot_bias.unsqueeze(1), None
+
+    layer = NativeMultiLoRAOutput()
+    context = LMHeadContext(output_layer=layer)
+    selected = torch.tensor([1, 2, 4, 7, 8])
+    output = context.project(torch.ones(5, 1), selected)
+    torch.testing.assert_close(output[:, 0], torch.tensor([1.0, 1.0, 2.0, 3.0, 3.0]))
+    output.sum().backward()
+    torch.testing.assert_close(layer.biases.grad[:, 0], torch.tensor([2.0, 1.0, 2.0]))
+    assert layer._native_lora_adapter.token_counts_by_slot == (3, 4, 2)
+
+    # Empty tile (e.g. empty CP rank) and single-slot case stay well-typed.
+    empty_out = context.project(torch.ones(0, 1), torch.empty(0, dtype=torch.long))
+    assert empty_out.shape == (0, 1)
+    assert layer._native_lora_adapter.token_counts_by_slot == (3, 4, 2)
+
+    layer._native_lora_adapter.token_counts_by_slot = (9,)
+    single_out = context.project(torch.ones(2, 1), torch.tensor([2, 6]))
+    torch.testing.assert_close(single_out[:, 0], torch.tensor([1.0, 1.0]))
+    assert layer._native_lora_adapter.token_counts_by_slot == (9,)
+
+
 def test_a_model_with_the_hook_is_accepted():
     check_model_takes_output_processor([_ModelWithHook(), _ModelWithHook()])
 

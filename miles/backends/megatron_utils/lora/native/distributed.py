@@ -20,7 +20,15 @@ def apply_lora_dropout(x: torch.Tensor, context: AttachContext, training: bool) 
 
 def branch_input(x: torch.Tensor, module: nn.Module, context: AttachContext) -> torch.Tensor:
     """Map a column-parallel LoRA branch's input into the TP region, as the wrapped module does."""
-    if context.sequence_parallel:
+    # Respect runtime sequence_parallel toggles (e.g. fused_lm_head turns off output_layer.sequence_parallel
+    # because hidden_states_output_processor already gathered hidden_states across TP).
+    sequence_parallel = (
+        context.sequence_parallel
+        and bool(
+            getattr(module, "sequence_parallel", True)  # config-access-exempt: nn.Module runtime attribute
+        )
+    )
+    if sequence_parallel:
         from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
         x = gather_from_sequence_parallel_region(x)

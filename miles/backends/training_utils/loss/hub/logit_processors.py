@@ -31,7 +31,9 @@ DEFAULT_LM_HEAD_TILE_ROWS = 4096
 class LMHead(Protocol):
     """The micro-batch's output layer under `--log-probs-backend fused_lm_head` (megatron_utils.lm_head.LMHeadContext)."""
 
-    def project(self, hidden_rows: torch.Tensor) -> torch.Tensor:  # [n, H] -> this rank's [n, V / TP] logits
+    def project(
+        self, hidden_rows: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> torch.Tensor:  # [n, H] -> this rank's [n, V / TP] logits
         ...
 
 
