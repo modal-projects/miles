@@ -178,6 +178,13 @@ class HuggingfaceAttention(MegatronModule, ABC):
 
         return output, bias
 
+    def backward_dw(self) -> None:
+        """No-op delayed-wgrad hook for Megatron 1F1B EP overlap (_BackwardDWWrapper).
+
+        HF attention modules use plain PyTorch projections without TE delayed wgrad deferral.
+        """
+        return
+
     @abstractmethod
     def hf_forward(self, hidden_states, packed_seq_params):
         """Huggingface forward function"""

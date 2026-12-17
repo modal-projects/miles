@@ -18,7 +18,9 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import TransformerLayer, get_transformer_layer_offset
+from megatron.core.utils import get_pg_rank
 
 from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import LinearAttnHeads
 from miles_plugins.models.kimi_k3.ops import KimiRMSNorm, attn_res_aggregate
@@ -309,12 +311,16 @@ class KimiK3TransformerLayer(TransformerLayer):
             _mark_tp_replicated(self.output_attn_res_norm)
             _mark_tp_replicated(self.output_attn_res_proj)
 
-        # stage entry/exit layers from the per-rank offsets; VPP is rejected, so vp_stage is None
-        pp_size = self.config.pipeline_model_parallel_size
-        stage_starts = {get_transformer_layer_offset(self.config, None, r) for r in range(pp_size)}
+        # Stage entry/exit layers for this virtual chunk; works uniformly across PP, uneven PP,
+        # VPP, and pipeline_model_parallel_layout.
+        pp_rank = get_pg_rank(self.pg_collection.pp)
+        stage_offset = get_transformer_layer_offset(self.config, self.vp_stage, pp_rank)
+        num_layers_in_stage = get_num_layers_to_build(self.config, self.vp_stage, pp_rank)
         layer_idx = self.layer_number - 1
-        self.is_stage_entry = layer_idx in stage_starts and layer_idx > 0
-        self.is_stage_exit = (layer_idx + 1) in stage_starts and layer_idx + 1 < self.config.num_layers
+        self.is_stage_entry = layer_idx == stage_offset and layer_idx > 0
+        self.is_stage_exit = (
+            layer_idx + 1 == stage_offset + num_layers_in_stage and layer_idx + 1 < self.config.num_layers
+        )
 
     @staticmethod
     def _add_bias(output_with_bias: tuple[torch.Tensor, torch.Tensor | None]) -> torch.Tensor:

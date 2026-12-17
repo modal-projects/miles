@@ -287,6 +287,10 @@ class DeepSeekV41Indexer(MegatronModule):
         indexer_replay_manager.register_to_module(
             self, "indexer_replay", stream_idx=sorted(config.v41_index_source_layer_ids).index(layer_id)
         )
+        # Both index_keys() and forward() run under @torch.no_grad() (top-k selection has no
+        # indexer loss). Freeze indexer parameters so Megatron DDP (--overlap-grad-reduce) and
+        # optimizer weight decay skip them, matching DSAMLASelfAttention / Glm5NextDSAAttention.
+        self.requires_grad_(False)
 
     @torch.no_grad()
     def index_keys(self, latent: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:

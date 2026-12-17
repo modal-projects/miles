@@ -213,3 +213,9 @@ class Glm5NextDSAAttention(DSAMLASelfAttention):
 
         output, bias = self.linear_proj(core_attn_out)
         return output, bias
+
+    def _backward_kv_proj(self):
+        # Glm5NextDSAAttention reads linear_kv_up_proj.weight directly in einsum (absorbed MLA)
+        # rather than calling linear_kv_up_proj.forward(), so only linear_kv_down_proj can queue
+        # a deferred TE weight gradient under --delay-wgrad-compute.
+        self.linear_kv_down_proj.backward_dw()

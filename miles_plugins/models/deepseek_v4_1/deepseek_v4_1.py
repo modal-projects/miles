@@ -1,4 +1,5 @@
 import copy
+import functools
 import os
 
 import einops
@@ -122,9 +123,9 @@ def v41_pipeline_bounds(config, vp_stage):
     pp = config.pipeline_model_parallel_size
     if pp == 1:
         return None
-    assert config.virtual_pipeline_model_parallel_size in (None, 1), "DeepSeek-V4.1 plugin: no virtual pipeline"
+    vpp = config.virtual_pipeline_model_parallel_size or 1
     assert config.pipeline_model_parallel_layout is None and config.num_layers_in_first_pipeline_stage is None
-    assert config.num_layers_in_last_pipeline_stage is None and config.num_layers % pp == 0
+    assert config.num_layers_in_last_pipeline_stage is None and config.num_layers % (pp * vpp) == 0
     offset = get_transformer_layer_offset(config, vp_stage)
     return offset + 1, offset + get_num_layers_to_build(config, vp_stage)
 
@@ -661,6 +662,7 @@ def _install_patches(config):
 
     original_forward = GPTModel.forward
 
+    @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         rt = get_runtime(self.config)
         rt.reset()
@@ -701,7 +703,10 @@ def get_dsv41_spec(args, config, vp_stage):
     config.v41_stage_bounds = v41_pipeline_bounds(config, vp_stage)
     config.v41_carry_state = config.pipeline_model_parallel_size > 1 or config.recompute_granularity == "full"
     config.v41_hf_checkpoint = args.hf_checkpoint
-    config.v41_runtime = V41Runtime()
+    if not hasattr(
+        config, "v41_runtime"
+    ):  # config-access-exempt: VPP invokes get_dsv41_spec once per virtual stage on the shared config
+        config.v41_runtime = V41Runtime()
     config.miles_dsa_topk_backend = args.miles_dsa_topk_backend
     _install_patches(config)
 

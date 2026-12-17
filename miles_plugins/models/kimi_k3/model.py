@@ -43,8 +43,6 @@ def configure_kimi_k3(config) -> None:
 
 
 def build_kimi_k3_spec(config, vp_stage=None, mla_attention=KimiK3Attention, *, mxfp4_experts: bool = False):
-    assert config.virtual_pipeline_model_parallel_size is None, "Kimi K3 does not support VPP yet"
-
     block_spec = get_gpt_decoder_block_spec(
         config,
         use_transformer_engine=True,
