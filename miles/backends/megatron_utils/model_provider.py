@@ -59,6 +59,17 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     provider.expert_tensor_parallel_size = args.backend.expert_tensor_parallel_size
     provider.sequence_parallel = args.backend.sequence_parallel
     provider.context_parallel_size = args.backend.context_parallel_size
+    for gtp_field in (
+        "tensor_parallel_num_weight_shards",
+        "expert_tensor_parallel_num_weight_shards",
+        "tensor_parallel_num_sequence_shards",
+        "gtp_weight_remat_size",
+        "expert_gtp_weight_remat_size",
+        "gtp_remat_nccl_ub",
+        "gtp_expert_remat_nccl_ub",
+    ):
+        if hasattr(provider, gtp_field) and gtp_field in vars(args.backend):  # config-access-exempt: Megatron 0.22 GTP fields forwarded only when supported by provider
+            setattr(provider, gtp_field, vars(args.backend)[gtp_field])
 
     # loss / sequence handling
     provider.calculate_per_token_loss = args.backend.calculate_per_token_loss  # CP>1 VL models assert this

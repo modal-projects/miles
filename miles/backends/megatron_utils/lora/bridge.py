@@ -173,6 +173,17 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.sequence_parallel = args.backend.sequence_parallel
     provider.virtual_pipeline_model_parallel_size = args.backend.virtual_pipeline_model_parallel_size
     provider.context_parallel_size = args.backend.context_parallel_size
+    for gtp_field in (
+        "tensor_parallel_num_weight_shards",
+        "expert_tensor_parallel_num_weight_shards",
+        "tensor_parallel_num_sequence_shards",
+        "gtp_weight_remat_size",
+        "expert_gtp_weight_remat_size",
+        "gtp_remat_nccl_ub",
+        "gtp_expert_remat_nccl_ub",
+    ):
+        if hasattr(provider, gtp_field) and gtp_field in vars(args.backend):  # config-access-exempt: Megatron 0.22 GTP fields forwarded only when supported by provider
+            setattr(provider, gtp_field, vars(args.backend)[gtp_field])
     provider.gradient_accumulation_fusion = args.backend.gradient_accumulation_fusion
     provider.recompute_granularity = args.backend.recompute_granularity
     provider.recompute_method = args.backend.recompute_method
