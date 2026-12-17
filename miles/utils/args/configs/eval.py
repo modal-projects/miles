@@ -73,6 +73,16 @@ class EvalConfig(BaseConfig):
             )
         ),
     ] = 2
+    eval_external_url: A[
+        str | None,
+        Arg(
+            help=(
+                "URL of an external eval service (e.g. a dedicated Stitch run sharing the "
+                "versions volume). Runs eval asynchronously without blocking training or "
+                "exporting HF snapshots."
+            )
+        ),
+    ] = None
 
 
 class EvalRolloutOnlyConfig(BaseConfig):

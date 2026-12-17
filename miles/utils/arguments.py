@@ -190,6 +190,9 @@ def _resolve_rollout_functions(args) -> None:
     assert not (
         args.eval_num_gpus > 0 and _compute_rollout_external(args)
     ), "eval_num_gpus cannot be set with external rollout engines."
+    assert not (
+        getattr(args, "eval_external_url", None) is not None and (args.eval_num_gpus > 0 or checkpoint_backend)
+    ), "--eval-external-url cannot be combined with --eval-num-gpus or a CheckpointEvalFn."
     args.eval_uses_snapshots = args.eval_num_gpus > 0 or checkpoint_backend
 
 
@@ -1958,7 +1961,9 @@ def miles_validate_args(args):
             "An external rollout service runs its own engines: it does not combine with "
             "--rollout-external-engine-addrs or --custom-inference-engine-provider-path."
         )
-        assert args.eval_interval is None, "An external rollout service does not serve eval during training yet."
+        assert args.eval_interval is None or args.eval_external_url is not None, (
+            "An external rollout service requires --eval-external-url to run eval during training."
+        )
         assert not (
             args.use_opd and args.opd_log_prob_top_k > 0
         ), "An external rollout service does not score the student for --opd-log-prob-top-k yet."
@@ -2279,6 +2284,18 @@ def miles_validate_args(args):
             "--namespaced-radix-cache requires the class-based rollout API; "
             "unset MILES_USE_LEGACY_ROLLOUT_V1 or pass --no-namespaced-radix-cache"
         )
+
+    if args.eval_external_url is not None:
+        assert (
+            not use_legacy_rollout_v1()
+        ), "--eval-external-url requires the class-based rollout API; unset MILES_USE_LEGACY_ROLLOUT_V1"
+        assert args.rollout_external_url is not None, "--eval-external-url requires --rollout-external-url."
+        assert args.eval_interval is not None, "--eval-external-url requires --eval-interval."
+        assert not args.colocate, "--eval-external-url is not supported with --colocate."
+        assert not args.debug_rollout_only, "--eval-external-url is not supported with debug_rollout_only."
+        assert (
+            args.load_debug_rollout_data is None
+        ), "--eval-external-url is not supported with --load-debug-rollout-data."
 
     # Both snapshot postures drive the same RolloutManager._eval_checkpoint path.
     # (The fleet-vs-CheckpointEvalFn conflict is asserted where the posture is derived.)

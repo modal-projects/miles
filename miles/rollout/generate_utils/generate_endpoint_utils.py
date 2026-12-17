@@ -19,7 +19,7 @@ from miles.rollout.generate_utils.sampling_mask import (
     should_return_sampling_mask,
 )
 from miles.router.backend import make_router_backend
-from miles.utils.http_utils import rollout_external_headers
+from miles.utils.http_utils import eval_external_headers, rollout_external_headers
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.media_refs import has_media, rollout_media_payload
 from miles.utils.output_store.plan import (
@@ -81,7 +81,10 @@ def router_routes_by_key(args) -> bool:
 def compute_request_headers(args, sample: Sample) -> dict[str, str]:
     headers = make_router_backend(args).routing_headers(sample.routing_key, args.sglang.models)
     if args.rollout_external_url is not None:
-        headers |= rollout_external_headers()
+        if getattr(args, "eval_external_url", None) == args.rollout_external_url:
+            headers |= eval_external_headers()
+        else:
+            headers |= rollout_external_headers()
     return headers
 
 

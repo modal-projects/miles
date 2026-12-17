@@ -587,6 +587,8 @@ async def update_weights(
     await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
     if args.rollout_external_url is None:
         return None
+    if getattr(args, "eval_external_url", None) is not None:
+        await inference_controller.record_external_publication(output.weight_version, output.publication)
     serving = _serve_external_rollout(
         args, inference_controller, output.weight_version, output.publication, rollout_id=rollout_id
     )

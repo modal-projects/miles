@@ -60,7 +60,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     if args.offload_rollout:
         await inference_controller.onload_kv()
 
-    eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor)
+    eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor, inference_controller=inference_controller)
     disposer.add(eval_dispatcher.drain)
 
     if args.eval_interval is not None and args.start_rollout_id == 0 and not args.skip_eval_before_train:
@@ -151,8 +151,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         on_update_cadence = (rollout_id + 1) % args.update_weights_interval == 0
-        # the last rollout can export engine weights off the update cadence
-        weight_update_due = on_update_cadence or checkpointer.exports_engine_weights(rollout_id)
+        eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
+        # the last rollout can export engine weights off the update cadence; external eval needs the step published
+        weight_update_due = (
+            on_update_cadence
+            or checkpointer.exports_engine_weights(rollout_id)
+            or (args.eval_external_url is not None and eval_due)
+        )
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.

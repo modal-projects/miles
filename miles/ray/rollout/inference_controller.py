@@ -70,6 +70,7 @@ class InferenceController:
         self._ticker: SimpleTicker | None = None
         self._engine_topology_reporter = EngineTopologyReporter()
         self._external_rollout = ExternalRollout(args.rollout_external_url) if args.rollout_external_url else None
+        self._latest_external_publication: tuple[int, dict | None] | None = None
 
     @lock_exempt
     @init_once
@@ -349,7 +350,16 @@ class InferenceController:
         return checksum_results
 
     @lock_exempt
+    async def record_external_publication(self, weight_version: int, publication: dict | None = None) -> None:
+        self._latest_external_publication = (weight_version, publication)
+
+    @lock_exempt
+    async def get_latest_external_publication(self) -> tuple[int, dict | None] | None:
+        return self._latest_external_publication
+
+    @lock_exempt
     async def update_external_rollout(self, weight_version: int, publication: dict | None = None) -> dict[str, float]:
+        self._latest_external_publication = (weight_version, publication)
         return await self._external_rollout.serve(weight_version, publication)
 
     @requires_lock

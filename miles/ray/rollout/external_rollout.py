@@ -3,11 +3,12 @@
 import asyncio
 import json
 import logging
+import time
 from urllib.parse import urlencode
 
 import httpx
 
-from miles.utils.http_utils import TCP_KEEPALIVE, _post, rollout_external_headers
+from miles.utils.http_utils import TCP_KEEPALIVE, _post, eval_external_headers, rollout_external_headers
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,109 @@ class ExternalRollout:
         # A reply slower than its web endpoint allows may come back as a redirect to where it will appear.
         async with httpx.AsyncClient(
             headers=rollout_external_headers(),
+            timeout=httpx.Timeout(None, connect=10.0),
+            follow_redirects=True,
+            transport=httpx.AsyncHTTPTransport(socket_options=TCP_KEEPALIVE),
+        ) as client:
+            if body is None:
+                return await _post(client, f"{self._url}{path}", None, action="get")
+            return await _post(client, f"{self._url}{path}", body)
+
+
+def _publication_stream_key(publication: dict | None) -> str | None:
+    if not isinstance(publication, dict):
+        return None
+    if publication.get("kind") == "lora":
+        return "lora"
+    manifest = publication.get("manifest")
+    if isinstance(manifest, str) and "/" in manifest:
+        return manifest.split("/", 1)[0]
+    return None
+
+
+def _same_publication_stream(previous: dict | None, current: dict | None) -> bool:
+    if previous is None or current is None:
+        return previous == current
+    prev_key = _publication_stream_key(previous)
+    curr_key = _publication_stream_key(current)
+    return prev_key is not None and prev_key == curr_key
+
+
+class ExternalEvalPool:
+    """Dedicated external eval service (e.g. a scale-to-zero Stitch run) on ``--eval-external-url``."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url.rstrip("/")
+        self._inference_url: str | None = None
+        self._start: dict | None = None
+        self._served: int | None = None
+        self._publication: dict | None = None
+
+    async def inference_url(self) -> str:
+        if self._inference_url is None:
+            try:
+                reply = await self._call("/info", None)
+                self._inference_url = (reply.get("inference_url") or self._url).rstrip("/")
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+                self._inference_url = self._url
+        return self._inference_url
+
+    async def pin(
+        self, version: int, publication: dict | None, *, wait_timeout: float = 1800.0
+    ) -> tuple[str, dict[str, float]]:
+        """Advances the eval pool to ``(version, publication)`` and ensures at least one engine is awake."""
+        started = time.monotonic()
+        inference_url = await self.inference_url()
+        publication_field = {} if publication is None else {"publication": publication}
+        can_advance = (
+            self._start is not None
+            and self._served is not None
+            and version > self._served
+            and _same_publication_stream(self._publication, publication)
+        )
+        if not can_advance:
+            reply = await self._call("/start", {"version": version, **publication_field})
+            self._start = {"start": version, "start_id": reply["start_id"]}
+        else:
+            await self._call(
+                "/versions",
+                {"version": version, "base_version": self._served, **self._start, **publication_field},
+            )
+        self._served, self._publication = version, publication
+        await self._wait_ready(inference_url, timeout=wait_timeout)
+        elapsed = time.monotonic() - started
+        logger.info(f"the external eval pool serves version {version} in {elapsed:.2f}s")
+        return inference_url, {"eval/sync_seconds": elapsed}
+
+    async def _wait_ready(self, inference_url: str, *, timeout: float) -> None:
+        """Wakes a scale-to-zero pool via GET /health; Modal only routes once the engine synced to head."""
+        deadline = time.monotonic() + timeout
+        last_error: Exception | None = None
+        async with httpx.AsyncClient(
+            headers=eval_external_headers(),
+            timeout=httpx.Timeout(60.0, connect=10.0),
+            follow_redirects=True,
+            transport=httpx.AsyncHTTPTransport(socket_options=TCP_KEEPALIVE),
+        ) as client:
+            while True:
+                try:
+                    response = await client.get(f"{inference_url}/health")
+                    if response.status_code == 200:
+                        return
+                    last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+                except httpx.HTTPError as exc:
+                    last_error = exc
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"external eval pool {inference_url} not ready after {timeout:.0f}s: {last_error}"
+                    ) from last_error
+                await asyncio.sleep(_STATUS_POLL_S)
+
+    async def _call(self, path: str, body: dict | None) -> dict:
+        async with httpx.AsyncClient(
+            headers=eval_external_headers(),
             timeout=httpx.Timeout(None, connect=10.0),
             follow_redirects=True,
             transport=httpx.AsyncHTTPTransport(socket_options=TCP_KEEPALIVE),

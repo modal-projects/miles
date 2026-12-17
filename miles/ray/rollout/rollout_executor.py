@@ -14,7 +14,7 @@ from miles.ray.rollout.debug_data import (
     save_debug_rollout_data,
 )
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, RolloutExecutorEvalFleet
-from miles.ray.rollout.external_rollout import resolve_external_inference_url
+from miles.ray.rollout.external_rollout import ExternalEvalPool, resolve_external_inference_url
 from miles.ray.rollout.metrics import log_eval_rollout_data, log_eval_skip, log_rollout_data
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
@@ -32,7 +32,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainInput,
     call_rollout_fn,
 )
-from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
+from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip, retarget_external_args
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
@@ -210,6 +210,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
         self._eval_lock = asyncio.Lock()
         self._eval_fleet: RolloutExecutorEvalFleet | None = None
+        self._eval_external_pool = ExternalEvalPool(args.eval_external_url) if args.eval_external_url else None
+        self._eval_external_state = None
 
         self._metric_checker = MetricChecker.maybe_create(args)
 
@@ -370,7 +372,10 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         export_time_seconds: float | None = None,
         require_marker: bool = True,
         weight_version: str | None = None,
+        external_publication: tuple[int, dict | None] | None = None,
     ) -> None:
+        if external_publication is not None:
+            return await self._eval_external(rollout_id, external_publication)
         if weight_version is not None or self.args.eval_uses_snapshots:
             return await self._eval_checkpoint(
                 rollout_id, hf_dir, export_time_seconds, require_marker, weight_version=weight_version
@@ -400,6 +405,47 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         metrics = log_eval_rollout_data(rollout_id, self.args, data, result.metrics)
         if self._metric_checker is not None:
             self._metric_checker.on_eval(metrics)
+
+    async def _eval_external(
+        self, rollout_id: int, external_publication: tuple[int, dict | None]
+    ) -> None:
+        """Pin the dedicated external eval pool to ``external_publication`` and evaluate asynchronously."""
+        assert self._eval_external_pool is not None, "external eval requires --eval-external-url"
+        from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+
+        version, publication = external_publication
+        start_time = time.time()
+        async with self._eval_lock:
+            try:
+                eval_inference_url, sync_metrics = await self._eval_external_pool.pin(version, publication)
+                if self._eval_external_state is None:
+                    eval_args = retarget_external_args(
+                        args=self.args,
+                        eval_url=self.args.eval_external_url,
+                        eval_inference_url=eval_inference_url,
+                        engine_count=max(self.args.inference_runtime_mut_state.engine_count, 1),
+                    )
+                    self._eval_external_state = GenerateState(eval_args)
+                eval_input = RolloutFnEvalInput(
+                    rollout_id=rollout_id,
+                    weight_version=str(version),
+                    generate_state=self._eval_external_state,
+                )
+                result = await maybe_await(self.eval_generate_rollout(eval_input))
+            except EvalSkip as e:
+                return self.report_eval_skip(rollout_id, e.reason)
+
+            data = result.data
+            report_rollout_samples(data, rollout_id=rollout_id, evaluation=True)
+            drop_conversations_not_dumped(self.args, data, evaluation=True)
+            save_debug_rollout_data(self.args, data, rollout_id=rollout_id, evaluation=True)
+            extra_metrics = {**sync_metrics, **(result.metrics or {})}
+            if (last_get_rollout_id := _single_or_none(self.last_get_rollout_id_of_model_id.values())) is not None:
+                extra_metrics["eval/lag_steps"] = max(last_get_rollout_id - rollout_id, 0)
+            extra_metrics["eval/duration_seconds"] = time.time() - start_time
+            metrics = log_eval_rollout_data(rollout_id, self.args, data, extra_metrics)
+            if self._metric_checker is not None:
+                self._metric_checker.on_eval(metrics)
 
     async def _eval_checkpoint(
         self,
