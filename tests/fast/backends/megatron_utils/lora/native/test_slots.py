@@ -253,7 +253,7 @@ def _two_copies(build, num_slots, *, tp_size=1, tp_rank=0):
     """Two multi-LoRA adapters with the same claimed slots and the same random, nonzero weights."""
     context = _context(rank=MAX_RANK, num_slots=num_slots, tp_size=tp_size, tp_rank=tp_rank)
     base_weight = _base_weight(torch.float64)
-    copies = [build_adapter(lambda: build(_Host(base_weight), context), context) for _ in range(2)]
+    copies = [build_adapter(lambda slot_context: build(_Host(base_weight), slot_context), context) for _ in range(2)]
     generator = torch.Generator().manual_seed(3)
     for slot in range(num_slots):
         rank, alpha = (MAX_RANK, 2)[slot % 2], 1.0 + slot  # a distinct scale per slot

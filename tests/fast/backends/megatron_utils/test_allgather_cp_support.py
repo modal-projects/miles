@@ -161,8 +161,6 @@ def test_hybrid_conversion_swaps_full_attention_multi_lora_counts_to_zigzag(monk
 
 
 def test_get_packed_seq_params_wires_cp_layout_views_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
-    from miles.backends.training_utils.parallel import GroupInfo, ParallelState
-
     captured = {}
 
     def fake_attach(packed_seq_params, *, args, cp_group, tp_group, tp_cp_group, sequence_parallel):
@@ -174,19 +172,12 @@ def test_get_packed_seq_params_wires_cp_layout_views_when_requested(monkeypatch:
         return packed_seq_params
 
     monkeypatch.setattr(parallel_mod, "_attach_mcore_cp_layout_views", fake_attach)
-    trivial = GroupInfo(rank=0, size=1, group=None)
-    cp_info = GroupInfo(rank=0, size=2, group="cp_group")
-    state = ParallelState(
-        intra_dp=trivial,
-        intra_dp_cp=cp_info,
-        cp=cp_info,
-        tp=trivial,
-        pp=trivial,
-        ep=trivial,
-        etp=trivial,
-        indep_dp=trivial,
+    state = SimpleNamespace(
+        cp=SimpleNamespace(rank=0, size=2, group="cp_group"),
+        tp=SimpleNamespace(rank=0, size=1, group=None),
     )
     monkeypatch.setattr(parallel_mod, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(parallel_mod.mpu, "get_tensor_and_context_parallel_group", lambda: "tp_cp_group")
 
     batch = {
         "cu_seqlens": torch.tensor([0, 8, 16], dtype=torch.int32),

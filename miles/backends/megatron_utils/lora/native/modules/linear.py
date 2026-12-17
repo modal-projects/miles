@@ -334,7 +334,7 @@ class NativeLoRAAdapter(nn.Module):
 
     def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
         scale = self.context.lora.scale
-        if delta.shape == out.shape and delta.dtype == out.dtype:
+        if delta.is_cuda and delta.shape == out.shape and delta.dtype == out.dtype:
             if not torch.is_grad_enabled() and out._base is None:
                 return out.add_(delta, alpha=scale)
             if delta._base is None and not delta.is_leaf and delta.requires_grad:
@@ -1102,7 +1102,7 @@ class NativeMultiLoRAAdapter(nn.Module):
         return torch.cat(parts, dim=0).view(out.shape)
 
     def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
-        if use_fused_dense_lora() and self._can_grouped_mm():
+        if out.is_cuda and use_fused_dense_lora() and self._can_grouped_mm():
             rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
             down = self.adapters[0].reduce_down(self._grouped_project_down(rows))
             return self._grouped_up_add(out, down, lambda adapter, scale: adapter._packed_b(scale=scale))

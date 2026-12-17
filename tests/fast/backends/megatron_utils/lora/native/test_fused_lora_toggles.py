@@ -135,6 +135,20 @@ def test_dense_multi_lora_fused_and_unfused_match_and_skip_idle_slots(monkeypatc
     for name in results["0"][2]:
         torch.testing.assert_close(results["1"][2][name], results["0"][2][name])
 
+    # Directly exercise the grouped down + up_add path on CPU and verify exact parity + idle-slot skip.
+    host.zero_grad()
+    adapter.zero_grad()
+    x_grp = x_base.clone().requires_grad_(True)
+    base_out = x_grp @ host.weight.t()
+    rows = x_grp.reshape(-1, x_grp.shape[-1])
+    down = adapter._grouped_project_down(rows)
+    out_grp = adapter._grouped_up_add(base_out, down, lambda a, sc: a._packed_b(scale=sc))
+    out_grp.sum().backward()
+    for p in adapter.adapters[1].parameters():
+        assert p.grad is None, "idle slot got gradient in _grouped_project_down/_grouped_up_add"
+    torch.testing.assert_close(out_grp.detach(), results["0"][0])
+    torch.testing.assert_close(x_grp.grad, results["0"][1])
+
 
 def test_gdn_in_proj_fused_and_unfused_match_and_disable_sp_bottleneck(monkeypatch):
     """GDN fused in_proj matches fallback forward/grads, skips idle slots, and never SP-gathers down."""

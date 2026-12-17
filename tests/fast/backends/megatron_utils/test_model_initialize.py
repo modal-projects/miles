@@ -96,6 +96,7 @@ def _mock_megatron_environment():
                 "get_megatron_optimizer": MagicMock(),
                 "Adam": _DummyOptimizer,
                 "CPUAdam": _DummyOptimizer,
+                "DistributedOptimizer": _DummyDistributedOptimizer,
             },
             is_package=True,
         )
@@ -127,6 +128,8 @@ def _mock_megatron_environment():
             {
                 "get_args": MagicMock(),
                 "_build_tokenizer": MagicMock(),
+                "get_run_config": MagicMock(),
+                "is_run_config_initialized": MagicMock(return_value=False),
                 "set_args": MagicMock(),
                 "set_run_config": MagicMock(),
             },
@@ -135,6 +138,7 @@ def _mock_megatron_environment():
         _stub_module(
             "megatron.training.checkpointing",
             {
+                "get_checkpoint_name": MagicMock(),
                 "load_checkpoint": MagicMock(),
                 "save_checkpoint": MagicMock(),
             },

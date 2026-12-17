@@ -107,8 +107,8 @@ class _ContiguousBaseExperts:
 
     def __init__(self, fc1: nn.Module, fc2: nn.Module) -> None:
         num_experts = int(fc1.num_gemms)
-        w1_list = [getattr(fc1, f"weight{e}") for e in range(num_experts)]
-        w2_list = [getattr(fc2, f"weight{e}") for e in range(num_experts)]
+        w1_list = [getattr(fc1, f"weight{e}") for e in range(num_experts)]  # config-access-exempt: TEGroupedLinear indexed weight
+        w2_list = [getattr(fc2, f"weight{e}") for e in range(num_experts)]  # config-access-exempt: TEGroupedLinear indexed weight
         assert not any(p.requires_grad for p in (*w1_list, *w2_list)), (
             "CuTeDSL expert LoRA requires frozen base expert weights"
         )
@@ -473,15 +473,15 @@ def _install_chunked_a2a_overlap(mlp: nn.Module, chunks: int = 2) -> bool:
     if (
         chunks <= 1
         or not isinstance(mlp.token_dispatcher, MoEAlltoAllTokenDispatcher)
-        or not hasattr(mlp, "routed_experts_compute")
-        or not hasattr(mlp, "shared_experts_compute")
-        or not hasattr(mlp, "route")
-        or not hasattr(mlp, "dispatch")
-        or not hasattr(mlp, "combine")
+        or not hasattr(mlp, "routed_experts_compute")  # config-access-exempt: MoE module method probe
+        or not hasattr(mlp, "shared_experts_compute")  # config-access-exempt: MoE module method probe
+        or not hasattr(mlp, "route")  # config-access-exempt: MoE module method probe
+        or not hasattr(mlp, "dispatch")  # config-access-exempt: MoE module method probe
+        or not hasattr(mlp, "combine")  # config-access-exempt: MoE module method probe
         or mlp.config.moe_shared_expert_overlap
         or mlp.config.overlap_moe_expert_parallel_comm
         or mlp.config.moe_expert_capacity_factor
-        or getattr(mlp, "moe_layer_recompute", False)
+        or getattr(mlp, "moe_layer_recompute", False)  # config-access-exempt: optional MoE recompute attr
     ):
         return False
 
@@ -525,7 +525,7 @@ def _install_chunked_a2a_overlap(mlp: nn.Module, chunks: int = 2) -> bool:
         bounds = _chunk_bounds(total)
         compute = torch.cuda.current_stream(flat.device)
         comm = _get_comm_stream(flat.device)
-        prepare = getattr(mlp, "_a2a_chunk_prepare", None)
+        prepare = getattr(mlp, "_a2a_chunk_prepare", None)  # config-access-exempt: runtime chunk callback on MoE module
         host_dispatcher = mlp.token_dispatcher
 
         probs, routing_map = mlp.route(hidden_states, None, input_ids, packed_seq_params)
@@ -569,7 +569,7 @@ def _install_chunked_a2a_overlap(mlp: nn.Module, chunks: int = 2) -> bool:
         finally:
             mlp.token_dispatcher = host_dispatcher
             mlp._a2a_chunk = None
-            clear_chunks = getattr(mlp, "_a2a_chunk_clear", None)
+            clear_chunks = getattr(mlp, "_a2a_chunk_clear", None)  # config-access-exempt: runtime chunk cleanup callback
             if clear_chunks is not None:
                 clear_chunks()
 
@@ -583,7 +583,7 @@ def _install_chunked_a2a_overlap(mlp: nn.Module, chunks: int = 2) -> bool:
 
 
 def _has_real_bias(mod: nn.Module) -> bool:
-    b = getattr(mod, "bias0", None)
+    b = getattr(mod, "bias0", None)  # config-access-exempt: TEGroupedLinear optional bias parameter
     return b is not None and torch.is_tensor(b) and b.numel() > 0
 
 
@@ -635,8 +635,8 @@ def _install_cutedsl_expert_lora(
 
     experts = mlp.experts
     fc1, fc2 = experts.linear_fc1, experts.linear_fc2
-    fc1_adapter = getattr(experts, "lora_fc1_adapter", None)
-    fc2_adapter = getattr(experts, "lora_fc2_adapter", None)
+    fc1_adapter = getattr(experts, "lora_fc1_adapter", None)  # config-access-exempt: runtime LoRA adapter ref
+    fc2_adapter = getattr(experts, "lora_fc2_adapter", None)  # config-access-exempt: runtime LoRA adapter ref
 
     skip_reason = None
     if fc1_adapter is None or fc2_adapter is None:
@@ -706,7 +706,7 @@ def _install_cutedsl_expert_lora(
     def route(_experts, inputs):
         hidden, per_expert = inputs[:2]
         device = hidden.device
-        chunk = getattr(mlp, "_a2a_chunk", None)
+        chunk = getattr(mlp, "_a2a_chunk", None)  # config-access-exempt: runtime chunk index on MoE module
         if chunk is not None and chunk in state.chunk_slot_rows:
             slot_of_row = state.chunk_slot_rows.pop(chunk)
             slot_of_row.record_stream(torch.cuda.current_stream(device))
@@ -1075,8 +1075,8 @@ def _install_cutedsl_dense_forward(
     elif isinstance(first, LoRALinear):
         param_names = (first.param_prefix,)
         out_perm = None
-        w_a0 = getattr(first, f"{first.param_prefix}_A")
-        w_b0 = getattr(first, f"{first.param_prefix}_B")
+        w_a0 = getattr(first, f"{first.param_prefix}_A")  # config-access-exempt: LoRALinear registered A param
+        w_b0 = getattr(first, f"{first.param_prefix}_B")  # config-access-exempt: LoRALinear registered B param
         branch_widths = (w_b0.shape[0],)
         k_in = w_a0.shape[1]
         n_out = w_b0.shape[0]
@@ -1087,8 +1087,8 @@ def _install_cutedsl_dense_forward(
             orig_attach(module, adapter)
             return
         param_names = tuple(first._active)
-        out_perm = getattr(first, "out_perm", None)
-        w_a0 = getattr(first, f"{param_names[0]}_A")
+        out_perm = getattr(first, "out_perm", None)  # config-access-exempt: optional split-adapter permutation buffer
+        w_a0 = getattr(first, f"{param_names[0]}_A")  # config-access-exempt: LoRASplitAdapter registered A param
         branch_widths = tuple(first._rows_by_param_prefix[name] for name in param_names)
         k_in = w_a0.shape[1]
         n_out = sum(branch_widths)
@@ -1105,7 +1105,7 @@ def _install_cutedsl_dense_forward(
         return
 
     original = module.forward
-    has_ln = hasattr(module, "return_layernorm_output")
+    has_ln = hasattr(module, "return_layernorm_output")  # config-access-exempt: TE LayerNormLinear feature probe
     if has_ln:
         module.return_layernorm_output = True
         module.return_layernorm_output_gathered = False
@@ -1130,8 +1130,8 @@ def _install_cutedsl_dense_forward(
                 dtype=torch.float32,
                 device=device,
             )
-        A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]
-        B_list = [getattr(ad, f"{nm}_B") for ad in adapter.adapters for nm in param_names]
+        A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]  # config-access-exempt: LoRA registered A param
+        B_list = [getattr(ad, f"{nm}_B") for ad in adapter.adapters for nm in param_names]  # config-access-exempt: LoRA registered B param
         return _CuTeDenseAdd.apply(
             base_out, x_rows, scales, table, branch_widths, out_perm, pre_z, pre_a, *A_list, *B_list
         )
@@ -1170,7 +1170,7 @@ def _install_cutedsl_dense_forward(
             pre_z = None
             pre_a = None
             if x_rows.shape[0] > 0:
-                A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]
+                A_list = [getattr(ad, f"{nm}_A") for ad in adapter.adapters for nm in param_names]  # config-access-exempt: LoRA registered A param
                 pool.ev_in.record(main_s)
                 with torch.cuda.stream(ls):
                     ls.wait_event(pool.ev_in)
@@ -1230,7 +1230,7 @@ def _patch_hc_tf32_and_frozen_skip() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    if getattr(hc_mod, "_spindle_hc_patched", False):
+    if getattr(hc_mod, "_spindle_hc_patched", False):  # config-access-exempt: module patch idempotency guard
         return
 
     @staticmethod

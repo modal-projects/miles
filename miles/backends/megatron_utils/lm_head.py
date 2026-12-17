@@ -54,8 +54,11 @@ class LMHeadContext:
 
 
 def _base_output_layer(output_layer: torch.nn.Module) -> torch.nn.Module:
-    # config-access-exempt: Bridge MultiLoRALinear wraps the Megatron output layer in `to_wrap`.
-    return output_layer.to_wrap if hasattr(output_layer, "tokens_per_adapter_splits") else output_layer
+    return (
+        output_layer.to_wrap
+        if hasattr(output_layer, "tokens_per_adapter_splits")  # config-access-exempt: Bridge MultiLoRALinear wrapper attr
+        else output_layer
+    )
 
 
 def _compute_tiled_splits(original: Sequence[int], rows: torch.Tensor) -> tuple[int, ...]:
@@ -79,8 +82,7 @@ def _sequence_parallel_off(output_layer: torch.nn.Module) -> Iterator[None]:
 @contextmanager
 def _tile_adapter_splits(output_layer: torch.nn.Module, rows: torch.Tensor | None) -> Iterator[None]:
     """Give a multi-LoRA output layer (Bridge or Native) the slot counts for the selected, ordered rows."""
-    # config-access-exempt: Bridge MultiLoRALinear exposes tokens_per_adapter_splits on the wrapper.
-    if hasattr(output_layer, "tokens_per_adapter_splits"):
+    if hasattr(output_layer, "tokens_per_adapter_splits"):  # config-access-exempt: Bridge MultiLoRALinear attr
         if rows is None:
             raise ValueError("multi-LoRA output projection needs source row indices")
         if output_layer.to_wrap.config.tensor_model_parallel_size != 1:
@@ -95,9 +97,8 @@ def _tile_adapter_splits(output_layer: torch.nn.Module, rows: torch.Tensor | Non
             output_layer.tokens_per_adapter_splits = original
         return
 
-    # config-access-exempt: Native Multi-LoRA LMHeadSpec records its adapter on output_layer.
-    native_adapter = getattr(output_layer, "_native_lora_adapter", None)
-    if native_adapter is not None and hasattr(native_adapter, "token_counts_by_slot"):
+    native_adapter = getattr(output_layer, "_native_lora_adapter", None)  # config-access-exempt: LMHeadSpec runtime ref
+    if native_adapter is not None and hasattr(native_adapter, "token_counts_by_slot"):  # config-access-exempt: multi-LoRA adapter attr
         if rows is None:
             raise ValueError("multi-LoRA output projection needs source row indices")
         original = native_adapter.token_counts_by_slot

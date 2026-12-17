@@ -197,9 +197,10 @@ def attach_projection_delta(gdn: nn.Module, adapter: LoRAGDNInProj | NativeMulti
     def _fallback_project(x):
         projections = original(x)
         deltas = adapter(x, gdn).split(gdn.in_proj_widths, dim=-1)
-        return type(projections)(
-            *(adapter.add_delta(projection, delta) for projection, delta in zip(projections, deltas, strict=True))
+        result = tuple(
+            adapter.add_delta(projection, delta) for projection, delta in zip(projections, deltas, strict=True)
         )
+        return result if type(projections) is tuple else type(projections)(*result)
 
     if isinstance(adapter, LoRAGDNInProj):
 
