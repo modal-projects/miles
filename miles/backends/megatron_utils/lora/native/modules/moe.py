@@ -10,21 +10,53 @@ from miles.backends.megatron_utils.lora.native.distributed import apply_lora_dro
 from miles.backends.megatron_utils.lora.native.modules.linear import (
     LoRADraw,
     NativeLoRAAdapter,
+    _fused_add_scaled_b,
     new_lora_a_parameter,
     new_lora_b_parameter,
+    use_fused_dense_lora,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
-def _grouped_linear(inputs: torch.Tensor, weights: torch.Tensor, tokens_per_expert) -> torch.Tensor:
+class _PackGroupedFC1BFn(torch.autograd.Function):
+    """Pack ``(w1_B, w3_B)`` ``[E, I, r]`` into one block-diagonal ``[E, 2*I, 2*r]`` weight so FC1 LoRA
+    runs as a single ``F.grouped_mm`` without two separate grouped GEMMs + full-activation ``torch.cat``."""
+
+    @staticmethod
+    def forward(ctx, w1_b: torch.Tensor, w3_b: torch.Tensor) -> torch.Tensor:
+        e, inter, rank = w1_b.shape
+        out = w1_b.new_zeros(e, 2 * inter, 2 * rank)
+        out[:, :inter, :rank].copy_(w1_b)
+        out[:, inter:, rank:].copy_(w3_b)
+        ctx.inter = inter
+        ctx.rank = rank
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        inter, rank = ctx.inter, ctx.rank
+        g1 = grad_out[:, :inter, :rank].contiguous() if ctx.needs_input_grad[0] else None
+        g3 = grad_out[:, inter:, rank:].contiguous() if ctx.needs_input_grad[1] else None
+        return g1, g3
+
+
+def _grouped_offsets(tokens_per_expert, device: torch.device) -> torch.Tensor:
+    """Compute int32 cumulative expert token offsets on ``device`` without forcing a CUDA->CPU sync."""
+    if isinstance(tokens_per_expert, torch.Tensor):
+        return tokens_per_expert.to(device=device, dtype=torch.int32, non_blocking=True).cumsum(0, dtype=torch.int32)
+    return torch.tensor(list(tokens_per_expert), device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+
+
+def _grouped_linear(
+    inputs: torch.Tensor, weights: torch.Tensor, tokens_per_expert, *, offsets: torch.Tensor | None = None
+) -> torch.Tensor:
     """Per-local-expert matmul over the permuted token buffer, one grouped GEMM."""
     if inputs.shape[0] == 0:
         # an empty slot or rank: nothing to compute, and its gradient would be all zeros
         return inputs.new_empty(0, weights.shape[1])
     if inputs.is_cuda:
-        offsets = torch.as_tensor(list(tokens_per_expert), device=inputs.device, dtype=torch.int32).cumsum(
-            0, dtype=torch.int32
-        )
+        if offsets is None:
+            offsets = _grouped_offsets(tokens_per_expert, inputs.device)
         return F.grouped_mm(inputs, weights.transpose(1, 2), offs=offsets)
     segments = torch.split(inputs, list(tokens_per_expert), dim=0)
     return torch.cat([F.linear(segment, weights[idx]) for idx, segment in enumerate(segments)], dim=0)
@@ -111,20 +143,47 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
         for branch, leaf in zip(self.branches, self.hf_leaves, strict=True):
             yield leaf, self.get_parameter(f"{branch}_A"), self.get_parameter(f"{branch}_B")
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, base_module: nn.Module, *host_args, offsets: torch.Tensor | None = None
+    ) -> torch.Tensor:
         tokens_per_expert = host_args[0]
         dropped = apply_lora_dropout(x, self.context, base_module.training)
+        if dropped.is_cuda and dropped.shape[0] > 0 and offsets is None:
+            offsets = _grouped_offsets(tokens_per_expert, dropped.device)
+        if (
+            self.shared_outer
+            and len(self.branches) == 2
+            and use_fused_dense_lora()
+            and dropped.is_cuda
+            and dropped.shape[0] > 0
+            and dropped.dtype in (torch.bfloat16, torch.float16)
+            and self.w1_B.shape[1] % 8 == 0
+            and (2 * self.context.lora.rank) % 8 == 0
+        ):
+            joint = F.linear(dropped, torch.cat([self.w1_A, self.w3_A], dim=0))
+            b_packed = _PackGroupedFC1BFn.apply(self.w1_B, self.w3_B)
+            return F.grouped_mm(joint.contiguous(), b_packed.transpose(1, 2), offs=offsets)
         return torch.cat(
             [
                 _grouped_linear(
-                    F.linear(dropped, a) if self.shared_outer else _grouped_linear(dropped, a, tokens_per_expert),
+                    (
+                        F.linear(dropped, a)
+                        if self.shared_outer
+                        else _grouped_linear(dropped, a, tokens_per_expert, offsets=offsets)
+                    ),
                     b,
                     tokens_per_expert,
+                    offsets=offsets,
                 )
                 for _, a, b in self.factors()
             ],
             dim=-1,
         )
+
+    def apply_delta(
+        self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args, offsets: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.add_delta(out, self.forward(x, base_module, *host_args, offsets=offsets))
 
     def weight_deltas(self):
         (host,) = self._hosts
@@ -220,14 +279,33 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
             ),
         )
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, base_module: nn.Module, *host_args, offsets: torch.Tensor | None = None
+    ) -> torch.Tensor:
         tokens_per_expert = host_args[0]
-        inner = _grouped_linear(
-            apply_lora_dropout(x, self.context, base_module.training), self.w2_A, tokens_per_expert
-        )
+        dropped = apply_lora_dropout(x, self.context, base_module.training)
+        if dropped.is_cuda and dropped.shape[0] > 0 and offsets is None:
+            offsets = _grouped_offsets(tokens_per_expert, dropped.device)
+        inner = _grouped_linear(dropped, self.w2_A, tokens_per_expert, offsets=offsets)
         return (
-            F.linear(inner, self.w2_B) if self.shared_outer else _grouped_linear(inner, self.w2_B, tokens_per_expert)
+            F.linear(inner, self.w2_B)
+            if self.shared_outer
+            else _grouped_linear(inner, self.w2_B, tokens_per_expert, offsets=offsets)
         )
+
+    def apply_delta(
+        self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args, offsets: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if self.shared_outer and use_fused_dense_lora():
+            tokens_per_expert = host_args[0]
+            inner = _grouped_linear(
+                apply_lora_dropout(x, self.context, base_module.training),
+                self.w2_A,
+                tokens_per_expert,
+                offsets=offsets,
+            )
+            return _fused_add_scaled_b(out, inner, self.w2_B, self.context.lora.scale)
+        return self.add_delta(out, self.forward(x, base_module, *host_args, offsets=offsets))
 
     def weight_deltas(self):
         (host,) = self._hosts

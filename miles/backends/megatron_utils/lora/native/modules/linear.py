@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import logging
 import math
+import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -16,6 +18,44 @@ import torch.nn.functional as F
 from miles.backends.megatron_utils.lora.native.distributed import apply_lora_dropout, branch_input, reduce_row_parallel
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext, ProjectionSpec, ShardLayout
 from miles_plugins.models.deepseek_v4.ops.grouped_matmul import grouped_matmul
+
+logger = logging.getLogger(__name__)
+
+_FUSED_DENSE_CONFLICT_WARNED = False
+
+
+def _env_truthy(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _active_cutedsl_generation() -> str | None:
+    gen = os.environ.get("MILES_CUTEDSL_MULTILORA_GEN") or os.environ.get("SPINDLE_MULTILORA_KERNEL_GEN")
+    if not gen or gen in ("off", "gen0_stock"):
+        return None
+    return gen
+
+
+def use_fused_dense_lora() -> bool:
+    """Whether Frontier's grouped/fused dense native-LoRA fast path is active.
+
+    Defaults to True unless MILES_CUTEDSL_MULTILORA_GEN is set. Always returns False
+    when CuTeDSL dense wrapping (gen2+) is active so #67 is never double-wrapped.
+    """
+    global _FUSED_DENSE_CONFLICT_WARNED
+    gen = _active_cutedsl_generation()
+    if gen in ("gen2_cutedsl_full", "gen3_cutedsl_hc_tf32", "gen4_cutedsl_system"):
+        if os.environ.get("MILES_FUSED_DENSE_LORA") and _env_truthy("MILES_FUSED_DENSE_LORA", False):
+            if not _FUSED_DENSE_CONFLICT_WARNED:
+                logger.warning(
+                    "Ignoring MILES_FUSED_DENSE_LORA=1 because MILES_CUTEDSL_MULTILORA_GEN=%s owns dense multi-LoRA wrapping.",
+                    gen,
+                )
+                _FUSED_DENSE_CONFLICT_WARNED = True
+        return False
+    return _env_truthy("MILES_FUSED_DENSE_LORA", default=gen is None)
 
 
 @dataclass(frozen=True)
@@ -132,6 +172,120 @@ def new_lora_a_parameter(
     return parameter
 
 
+class _FusedLoRAAddMMFn(torch.autograd.Function):
+    """Fused ``out + scale * (down @ weight_b.T)`` via cuBLAS ``torch.addmm`` (no temp delta / mul / add)."""
+
+    @staticmethod
+    def forward(ctx, out: torch.Tensor, down: torch.Tensor, weight_b: torch.Tensor, scale: float) -> torch.Tensor:
+        orig_shape = out.shape
+        out_dim = orig_shape[-1]
+        rank = weight_b.shape[1]
+        out_2d = out.reshape(-1, out_dim)
+        down_2d = down.reshape(-1, rank).contiguous()
+        res = torch.addmm(out_2d, down_2d, weight_b.t(), beta=1.0, alpha=scale)
+        ctx.save_for_backward(down_2d, weight_b)
+        ctx.scale = scale
+        ctx.down_shape = down.shape
+        ctx.out_dim = out_dim
+        return res.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        down_2d, weight_b = ctx.saved_tensors
+        scale = ctx.scale
+        d_out = grad_out if ctx.needs_input_grad[0] else None
+        need_down = ctx.needs_input_grad[1]
+        need_b = ctx.needs_input_grad[2]
+        go_2d = grad_out.reshape(-1, ctx.out_dim).contiguous() if (need_down or need_b) else None
+        d_down = None
+        if need_down:
+            d_down = torch.mm(go_2d, weight_b)
+            if scale != 1.0:
+                d_down.mul_(scale)
+            d_down = d_down.view(ctx.down_shape)
+        d_b = None
+        if need_b:
+            d_b = torch.mm(go_2d.t(), down_2d)
+            if scale != 1.0:
+                d_b.mul_(scale)
+        return d_out, d_down, d_b, None
+
+
+class _PackSplitLoRABFn(torch.autograd.Function):
+    """Pack active split-projection B matrices into one ``[total_rows, n_active * rank]`` block-diagonal
+    weight (applying any row permutation and scalar scale on the tiny weight instead of the full activation)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        total_rows: int,
+        rank: int,
+        scale: float,
+        perm: torch.Tensor | None,
+        inv_perm: torch.Tensor | None,
+        starts: tuple[int, ...],
+        lens: tuple[int, ...],
+        *bs: torch.Tensor,
+    ) -> torch.Tensor:
+        n_active = len(bs)
+        b_packed = bs[0].new_zeros(total_rows, n_active * rank)
+        for idx, (start, length, b) in enumerate(zip(starts, lens, bs, strict=True)):
+            dst = b_packed[start : start + length, idx * rank : (idx + 1) * rank]
+            if scale == 1.0:
+                dst.copy_(b)
+            elif scale != 0.0:
+                dst.copy_(b).mul_(scale)
+        if perm is not None:
+            b_packed = b_packed.index_select(0, perm)
+        ctx.rank = rank
+        ctx.scale = scale
+        ctx.inv_perm = inv_perm
+        ctx.starts = starts
+        ctx.lens = lens
+        return b_packed
+
+    @staticmethod
+    def backward(ctx, grad_b_packed: torch.Tensor):
+        if ctx.inv_perm is not None:
+            grad_b_packed = grad_b_packed.index_select(0, ctx.inv_perm)
+        rank = ctx.rank
+        scale = ctx.scale
+        grads = []
+        for idx, (start, length) in enumerate(zip(ctx.starts, ctx.lens, strict=True)):
+            if not ctx.needs_input_grad[7 + idx]:
+                grads.append(None)
+                continue
+            if scale == 0.0:
+                grads.append(grad_b_packed.new_zeros(length, rank))
+            else:
+                g = grad_b_packed[start : start + length, idx * rank : (idx + 1) * rank].contiguous()
+                if scale != 1.0:
+                    g.mul_(scale)
+                grads.append(g)
+        return (None, None, None, None, None, None, None, *grads)
+
+
+def _fused_add_scaled_b(
+    out: torch.Tensor,
+    down: torch.Tensor,
+    weight_b: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Compute ``out + scale * (down @ weight_b.T)``, fusing via ``torch.addmm`` on CUDA."""
+    if (
+        out.is_cuda
+        and down.is_cuda
+        and out.is_contiguous()
+        and out.dtype == down.dtype == weight_b.dtype
+        and scale != 0.0
+    ):
+        return _FusedLoRAAddMMFn.apply(out, down, weight_b, scale)
+    delta = F.linear(down, weight_b)
+    if scale == 0.0:
+        return out + 0.0 * delta
+    return torch.add(out, delta, alpha=scale)
+
+
 class NativeLoRAAdapter(nn.Module):
     """Base class for a self-describing native-LoRA delta module."""
 
@@ -184,8 +338,14 @@ class NativeLoRAAdapter(nn.Module):
             if not torch.is_grad_enabled() and out._base is None:
                 return out.add_(delta, alpha=scale)
             if delta._base is None and not delta.is_leaf and delta.requires_grad:
+                if scale == 1.0:
+                    return delta.add_(out)
                 return delta.mul_(scale).add_(out)
         return torch.add(out, delta, alpha=scale)
+
+    def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        """Compute and add this adapter's delta directly onto ``out``; subclasses fuse to avoid temp copies."""
+        return self.add_delta(out, self(x, base_module, *host_args))
 
     def exports(self) -> Iterator[ProjectionExport]:
         """Yield one public descriptor per logical projection; adapters owning an ``export_plan`` have none."""
@@ -314,8 +474,19 @@ class LoRALinear(PhasedLoRAAdapter):
         )
         self._validate_projection_parameters()
 
+    def _use_sp_bottleneck_gather(self) -> bool:
+        return (
+            use_fused_dense_lora()
+            and self.layout == ShardLayout.COLUMN
+            and self.context.sequence_parallel
+            and self.context.tp_size > 1
+            and not self.context.lora.dropout
+        )
+
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
         if self.layout == ShardLayout.COLUMN:
+            if self._use_sp_bottleneck_gather():
+                return x
             return branch_input(x, base_module, self.context)
         assert self.layout in (ShardLayout.ROW, ShardLayout.REPLICATED), f"unknown LoRA linear layout {self.layout}"
         return apply_lora_dropout(x, self.context, base_module.training)
@@ -326,12 +497,45 @@ class LoRALinear(PhasedLoRAAdapter):
         )  # config-access-exempt: the projection prefix selects its registered A parameter
 
     def reduce_down(self, down: torch.Tensor) -> torch.Tensor:
+        if self._use_sp_bottleneck_gather():
+            from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+            return gather_from_sequence_parallel_region(down)
         return reduce_row_parallel(down, self.context) if self.layout == ShardLayout.ROW else down
 
     def project_up(self, down: torch.Tensor) -> torch.Tensor:
         return F.linear(
             down, getattr(self, f"{self.param_prefix}_B")
         )  # config-access-exempt: the projection prefix selects its registered B parameter
+
+    def _packed_a(self) -> torch.Tensor:
+        return getattr(
+            self, f"{self.param_prefix}_A"
+        )  # config-access-exempt: the projection prefix selects its registered A parameter
+
+    def _packed_b(self, scale: float = 1.0) -> torch.Tensor:
+        b = getattr(
+            self, f"{self.param_prefix}_B"
+        )  # config-access-exempt: the projection prefix selects its registered B parameter
+        return b if scale == 1.0 else b * scale
+
+    def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        del host_args
+        down = self.reduce_down(self.project_down(self.prepare_input(x, base_module)))
+        weight_b = getattr(
+            self, f"{self.param_prefix}_B"
+        )  # config-access-exempt: the projection prefix selects its registered B parameter
+        scale = self.context.lora.scale
+        if (
+            use_fused_dense_lora()
+            and out.is_cuda
+            and down.is_cuda
+            and out.is_contiguous()
+            and out.dtype == down.dtype == weight_b.dtype
+            and scale != 0.0
+        ):
+            return _FusedLoRAAddMMFn.apply(out, down, weight_b, scale)
+        return self.add_delta(out, F.linear(down, weight_b))
 
     def exports(self) -> Iterator[ProjectionExport]:
         yield from self._export_projections()
@@ -393,6 +597,9 @@ class LoRAGroupedColumnLinear(LoRALinear):
         # the host weight lives on the attention block; a list keeps it out of this adapter's parameters
         self._host_weight = [kwargs["reference"]]
 
+    def _use_sp_bottleneck_gather(self) -> bool:
+        return False
+
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
         return apply_lora_dropout(x, self.context, base_module.training)
 
@@ -400,6 +607,11 @@ class LoRAGroupedColumnLinear(LoRALinear):
         return grouped_matmul(
             down, getattr(self, f"{self.param_prefix}_B")
         )  # config-access-exempt: the projection prefix selects its registered B parameter
+
+    def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        del host_args
+        down = self.reduce_down(self.project_down(self.prepare_input(x, base_module)))
+        return self.add_delta(out, self.project_up(down))
 
     def weight_deltas(self):
         (weight,) = self._host_weight
@@ -450,6 +662,17 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
         self.context = context
         self._rows_by_param_prefix = rows_by_param_prefix
         self._active = tuple(projection.param_prefix for projection in ordered)
+        starts: list[int] = []
+        lens: list[int] = []
+        offset = 0
+        for name, rows in rows_by_param_prefix.items():
+            if name in self._active:
+                starts.append(offset)
+                lens.append(rows)
+            offset += rows
+        self._active_starts = tuple(starts)
+        self._active_lens = tuple(lens)
+        self._total_rows = offset
         for projection in ordered:
             name = projection.param_prefix
             self.register_parameter(
@@ -499,18 +722,77 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
         (host,) = self._hosts
         yield host.weight, lambda: self._packed_weight_delta(host.weight)
 
+    def _use_sp_bottleneck_gather(self) -> bool:
+        return (
+            use_fused_dense_lora()
+            and self.context.sequence_parallel
+            and self.context.tp_size > 1
+            and not self.context.lora.dropout
+        )
+
     def _branch_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        if self._use_sp_bottleneck_gather():
+            return x
         return branch_input(x, base_module, self.context)
 
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
         return self._branch_input(x, base_module)
 
+    def reduce_down(self, down: torch.Tensor) -> torch.Tensor:
+        if self._use_sp_bottleneck_gather():
+            from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+            return gather_from_sequence_parallel_region(down)
+        return down
+
     def project_down(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(
-            x, torch.cat([getattr(self, f"{name}_A") for name in self._active], dim=0)
-        )  # config-access-exempt: the registered projection name selects its A parameter
+        return F.linear(x, self._packed_a())
+
+    def _packed_a(self) -> torch.Tensor:
+        if len(self._active) == 1:
+            return getattr(
+                self, f"{self._active[0]}_A"
+            )  # config-access-exempt: the registered projection name selects its A parameter
+        return torch.cat(
+            [
+                getattr(
+                    self, f"{name}_A"
+                )  # config-access-exempt: the registered projection name selects its A parameter
+                for name in self._active
+            ],
+            dim=0,
+        )
+
+    def _can_pack_b_in_weight_space(self) -> bool:
+        return type(self)._pack is LoRASplitAdapter._pack or hasattr(
+            self, "inv_perm"
+        )  # config-access-exempt: subclasses overriding _pack register inv_perm to enable weight-space packing
+
+    def _packed_b(self, scale: float = 1.0) -> torch.Tensor:
+        bs = tuple(
+            getattr(self, f"{name}_B")  # config-access-exempt: the registered projection name selects its B parameter
+            for name in self._active
+        )
+        perm = getattr(
+            self, "out_perm", None
+        )  # config-access-exempt: optional output-row permutation buffer on split adapters
+        inv_perm = getattr(
+            self, "inv_perm", None
+        )  # config-access-exempt: inverse of out_perm for weight-space gradient scatter
+        return _PackSplitLoRABFn.apply(
+            self._total_rows,
+            self.context.lora.rank,
+            scale,
+            perm,
+            inv_perm,
+            self._active_starts,
+            self._active_lens,
+            *bs,
+        )
 
     def project_up(self, down: torch.Tensor) -> torch.Tensor:
+        if use_fused_dense_lora() and down.is_cuda and self._can_pack_b_in_weight_space():
+            return F.linear(down, self._packed_b())
         rank = self.context.lora.rank
         active_delta = {
             name: F.linear(
@@ -523,6 +805,24 @@ class LoRASplitAdapter(PhasedLoRAAdapter):
             for name, rows in self._rows_by_param_prefix.items()
         ]
         return self._pack(torch.cat(full_delta, dim=-1))
+
+    def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        del host_args
+        down = self.reduce_down(self.project_down(self.prepare_input(x, base_module)))
+        scale = self.context.lora.scale
+        if (
+            use_fused_dense_lora()
+            and out.is_cuda
+            and down.is_cuda
+            and out.is_contiguous()
+            and out.shape[-1] == self._total_rows
+            and self._can_pack_b_in_weight_space()
+            and scale != 0.0
+        ):
+            b_packed = self._packed_b()
+            if out.dtype == down.dtype == b_packed.dtype:
+                return _FusedLoRAAddMMFn.apply(out, down, b_packed, scale)
+        return self.add_delta(out, self.project_up(down))
 
     def exports(self) -> Iterator[ProjectionExport]:
         yield from self._export_projections()
@@ -550,11 +850,9 @@ class LoRASplitQKV(LoRASplitAdapter):
             projections=projections,
             rows_by_param_prefix={"q": q_rows, "k": num_kv * head_dim, "v": num_kv * head_dim},
         )
-        self.register_buffer(
-            "out_perm",
-            build_qkv_permutation(num_q, num_kv, head_dim, reference.device, context.output_gate),
-            persistent=False,
-        )
+        out_perm = build_qkv_permutation(num_q, num_kv, head_dim, reference.device, context.output_gate)
+        self.register_buffer("out_perm", out_perm, persistent=False)
+        self.register_buffer("inv_perm", torch.argsort(out_perm), persistent=False)
 
     def _pack(self, delta: torch.Tensor) -> torch.Tensor:
         return delta.index_select(-1, self.out_perm)
@@ -588,6 +886,7 @@ def attach_delta_forward(
     add_delta: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     *,
     host_returns_bias: bool = True,
+    apply_delta: Callable[..., torch.Tensor] | None = None,
 ) -> None:
     """Add ``delta(x, module, *host_args)`` to a host linear by ``add_delta(out, delta)``, preserving ``(out, bias)``.
 
@@ -604,30 +903,62 @@ def attach_delta_forward(
         module.return_layernorm_output = True
         module.return_layernorm_output_gathered = False
 
-        def forward(x, *args, **kwargs):
-            if module.te_return_bias:
-                out, bias, normed = original(x, *args, **kwargs)
-            else:
-                (out, normed), bias = original(x, *args, **kwargs)
-            return add_delta(out, delta(normed, module, *args)), bias
+        if apply_delta is not None:
+
+            def forward(x, *args, **kwargs):
+                if module.te_return_bias:
+                    out, bias, normed = original(x, *args, **kwargs)
+                else:
+                    (out, normed), bias = original(x, *args, **kwargs)
+                return apply_delta(out, normed, module, *args), bias
+
+        else:
+
+            def forward(x, *args, **kwargs):
+                if module.te_return_bias:
+                    out, bias, normed = original(x, *args, **kwargs)
+                else:
+                    (out, normed), bias = original(x, *args, **kwargs)
+                return add_delta(out, delta(normed, module, *args)), bias
 
     elif host_returns_bias:
 
-        def forward(x, *args, **kwargs):
-            out, bias = original(x, *args, **kwargs)
-            return add_delta(out, delta(x, module, *args)), bias
+        if apply_delta is not None:
+
+            def forward(x, *args, **kwargs):
+                out, bias = original(x, *args, **kwargs)
+                return apply_delta(out, x, module, *args), bias
+
+        else:
+
+            def forward(x, *args, **kwargs):
+                out, bias = original(x, *args, **kwargs)
+                return add_delta(out, delta(x, module, *args)), bias
 
     else:
 
-        def forward(x, *args, **kwargs):
-            return add_delta(original(x, *args, **kwargs), delta(x, module, *args))
+        if apply_delta is not None:
+
+            def forward(x, *args, **kwargs):
+                return apply_delta(original(x, *args, **kwargs), x, module, *args)
+
+        else:
+
+            def forward(x, *args, **kwargs):
+                return add_delta(original(x, *args, **kwargs), delta(x, module, *args))
 
     module.forward = forward
 
 
 def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter | NativeMultiLoRAAdapter) -> None:
     """Make a one-host adapter's forward the delta of ``module``."""
-    attach_delta_forward(module, adapter, adapter.add_delta, host_returns_bias=adapter.host_returns_bias)
+    attach_delta_forward(
+        module,
+        adapter,
+        adapter.add_delta,
+        host_returns_bias=adapter.host_returns_bias,
+        apply_delta=adapter.apply_delta,
+    )
     adapter.bind_host(module)
 
 
@@ -642,6 +973,26 @@ def build_adapter(
         for slot in range(context.lora.num_slots)
     ]
     return NativeMultiLoRAAdapter(adapters, context)
+
+
+_GROUPED_OFFS_CACHE: dict[tuple[tuple[int, ...], torch.device], torch.Tensor] = {}
+
+
+def _cached_grouped_offs(counts: list[int], device: torch.device) -> torch.Tensor:
+    """Return a cached int32 cumulative offset tensor on ``device`` for ``F.grouped_mm`` without per-layer H2D syncs."""
+    key = (tuple(counts), device)
+    offs = _GROUPED_OFFS_CACHE.get(key)
+    if offs is None:
+        if len(_GROUPED_OFFS_CACHE) >= 256:
+            _GROUPED_OFFS_CACHE.clear()
+        acc = 0
+        cum: list[int] = []
+        for count in counts:
+            acc += count
+            cum.append(acc)
+        offs = torch.tensor(cum, dtype=torch.int32).to(device=device, non_blocking=True)
+        _GROUPED_OFFS_CACHE[key] = offs
+    return offs
 
 
 class NativeMultiLoRAAdapter(nn.Module):
@@ -672,10 +1023,117 @@ class NativeMultiLoRAAdapter(nn.Module):
         for adapter in self.adapters:
             adapter.bind_host(host)
 
+    def _can_grouped_mm(self) -> bool:
+        a0 = self.adapters[0]
+        if isinstance(a0, LoRAGroupedColumnLinear):
+            return False
+        if isinstance(a0, LoRALinear):
+            return True
+        if isinstance(a0, LoRASplitAdapter):
+            return a0._can_pack_b_in_weight_space()
+        return False
+
+    def _grouped_project_down(self, rows: torch.Tensor) -> torch.Tensor:
+        slots = self._routed_slots()
+        counts = self._routed_counts(len(rows), slots)
+        a_list = [self.adapters[slot]._packed_a() for slot in slots]
+        k_r, hidden = a_list[0].shape
+        if (
+            rows.is_cuda
+            and rows.shape[0] > 0
+            and rows.dtype in (torch.bfloat16, torch.float16)
+            and len(a_list) > 1
+            and hidden % 8 == 0
+            and k_r % 8 == 0
+        ):
+            a_stack = torch.stack(a_list, dim=0)
+            offs = _cached_grouped_offs(counts, rows.device)
+            return F.grouped_mm(rows.contiguous(), a_stack.transpose(1, 2), offs=offs)
+        if len(slots) == 1:
+            return self.adapters[slots[0]].project_down(rows)
+        return torch.cat(
+            [
+                self.adapters[slot].project_down(slot_rows)
+                for slot, slot_rows in zip(slots, rows.split(counts), strict=True)
+            ]
+        )
+
+    def _grouped_up_add(
+        self,
+        out: torch.Tensor,
+        down: torch.Tensor,
+        b_getter: Callable[[PhasedLoRAAdapter, float], torch.Tensor],
+    ) -> torch.Tensor:
+        out_rows = _as_token_rows(out)
+        slots = self._routed_slots()
+        counts = self._routed_counts(len(out_rows), slots)
+        scales = [self.lora_alphas_by_slot[slot] / self.lora_ranks_by_slot[slot] for slot in slots]
+        out_dim = out_rows.shape[-1]
+        k_r = down.shape[-1]
+        if (
+            out_rows.is_cuda
+            and down.is_cuda
+            and out_rows.shape[0] > 0
+            and len(slots) > 1
+            and out_rows.dtype == down.dtype
+            and out_rows.dtype in (torch.bfloat16, torch.float16)
+            and out_dim % 8 == 0
+            and k_r % 8 == 0
+        ):
+            b_stack = torch.stack(
+                [b_getter(self.adapters[slot], scale) for slot, scale in zip(slots, scales, strict=True)],
+                dim=0,
+            )
+            offs = _cached_grouped_offs(counts, out_rows.device)
+            delta = F.grouped_mm(down.contiguous(), b_stack.transpose(1, 2), offs=offs)
+            return delta.add_(out_rows).view(out.shape)
+        if len(slots) == 1:
+            b = b_getter(self.adapters[slots[0]], 1.0)
+            return _fused_add_scaled_b(out_rows, down, b, scales[0]).view(out.shape)
+        # Fallback for narrow outputs (e.g. GDN in_proj_a/b where out_dim % 8 != 0) or CPU.
+        parts = []
+        offset = 0
+        for slot, count, scale in zip(slots, counts, scales, strict=True):
+            slot_out = out_rows[offset : offset + count]
+            slot_down = down[offset : offset + count]
+            offset += count
+            b = b_getter(self.adapters[slot], 1.0)
+            parts.append(_fused_add_scaled_b(slot_out, slot_down, b, scale))
+        return torch.cat(parts, dim=0).view(out.shape)
+
+    def apply_delta(self, out: torch.Tensor, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:
+        if use_fused_dense_lora() and self._can_grouped_mm():
+            rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
+            down = self.adapters[0].reduce_down(self._grouped_project_down(rows))
+            return self._grouped_up_add(out, down, lambda adapter, scale: adapter._packed_b(scale=scale))
+        return self.add_delta(out, self(x, base_module, *host_args))
+
     def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
         """The unscaled delta, one row per token; ``add_delta`` applies each slot's scale."""
         rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
         slots = self._routed_slots()
+        if use_fused_dense_lora() and self._can_grouped_mm():
+            down = self.adapters[0].reduce_down(self._grouped_project_down(rows))
+            counts = self._routed_counts(len(down), slots)
+            b_list = [self.adapters[slot]._packed_b() for slot in slots]
+            out_dim, k_r = b_list[0].shape
+            if (
+                down.is_cuda
+                and down.shape[0] > 0
+                and len(b_list) > 1
+                and down.dtype in (torch.bfloat16, torch.float16)
+                and out_dim % 8 == 0
+                and k_r % 8 == 0
+            ):
+                b_stack = torch.stack(b_list, dim=0)
+                offs = _cached_grouped_offs(counts, down.device)
+                return F.grouped_mm(down.contiguous(), b_stack.transpose(1, 2), offs=offs)
+            return torch.cat(
+                [
+                    self.adapters[slot].project_up(slot_down)
+                    for slot, slot_down in zip(slots, down.split(counts), strict=True)
+                ]
+            )
         down = torch.cat(
             [
                 self.adapters[slot].project_down(slot_rows)
