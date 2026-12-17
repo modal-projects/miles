@@ -8,6 +8,7 @@ available to each slot's optimizer."""
 import logging
 import math
 from argparse import Namespace
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import fields
 
@@ -232,12 +233,18 @@ def accumulate_gradients(model_chunks):
 def step_slot_optimizers(
     slot_optimizers: dict[int, SlotOptimizer],
     adam_params_by_slot: dict[int, dict],
+    *,
+    before_step_hook: Callable[[list[int], dict[int, SlotOptimizer]], None] | None = None,
+    after_step_hook: Callable[[list[int], dict[int, SlotOptimizer], dict[int, dict]], None] | None = None,
 ) -> dict[int, dict]:
     """Step slots in the same order on every rank; execution failures invalidate the cell."""
     slots = sorted(adam_params_by_slot)
     for slot in slots:
         slot_optimizers[slot].apply_adam_params(adam_params_by_slot[slot])
         slot_optimizers[slot].prepare_grads()
+
+    if before_step_hook is not None:
+        before_step_hook(slots, slot_optimizers)
 
     outcomes = {
         slot: slot_optimizers[slot].clip_and_step(adam_params_by_slot[slot]["grad_clip_norm"]) for slot in slots
@@ -247,4 +254,6 @@ def step_slot_optimizers(
     for slot in slots:
         if "grad_norm" in outcomes[slot]:
             slot_optimizers[slot].allgather_params()
+    if after_step_hook is not None:
+        after_step_hook(slots, slot_optimizers, outcomes)
     return outcomes

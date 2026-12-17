@@ -20,7 +20,7 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
@@ -61,6 +61,7 @@ from miles.utils.types import SampleLineage
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
+from ._frontier_phase_profiler import FrontierStepPhaseTracker, get_active_tracker, get_frontier_signal_probe
 from .checkpoint import load_checkpoint, save_checkpoint
 from .ci_utils import (
     check_model_hashes,
@@ -512,6 +513,10 @@ def forward_only(
         fn_args = compute_custom_function_config(args, x)
         custom_before_log_prob_hook(fn_args, model_chunks, store_prefix)
 
+    _signal_probe = get_frontier_signal_probe()
+    if _signal_probe is not None and rollout_id == 0 and store_prefix == "":
+        _signal_probe.install_step0_hooks(model_chunks)
+
     forward_backward_func = get_forward_backward_func()
     # Don't care about timing during evaluation
     config.timers = None
@@ -543,6 +548,15 @@ def forward_only(
         aggregated = aggregate_forward_results(forward_data_store, data_iterator[0], args, store_prefix="")
         for key, value in aggregated.items():
             rollout_data[f"{store_prefix}{key}"] = value
+    if _signal_probe is not None and rollout_id == 0:
+        _rd = (
+            getattr(data_iterator[0], "rollout_data", None) if data_iterator else None
+        )  # config-access-exempt: DataIterator exposes rollout_data dict on Miles iterators
+        _sids = _rd.get("sample_indices") if isinstance(_rd, dict) else None
+        _lms = _rd.get("loss_masks") if isinstance(_rd, dict) else None
+        _signal_probe.on_forward_only_end(
+            rollout_data, store_prefix=store_prefix, sample_indices=_sids, loss_masks=_lms
+        )
     return rollout_data
 
 
@@ -587,6 +601,10 @@ def run_forward_backward_pass(
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
+
+        _tracker = get_active_tracker()
+        if _tracker is not None and not forward_only:
+            _tracker.on_forward_step(unwrap_model(model) is unwrap_model(model_chunks[0]))
 
         # Get the batch.
         batch = get_batch(
@@ -746,9 +764,16 @@ def train_one_step(
         fn_args = compute_custom_function_config(args, x)
         custom_before_train_step_hook(fn_args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
+    _signal_probe = get_frontier_signal_probe()
+    if _signal_probe is not None:
+        _signal_probe.on_train_step_start(rollout_id, step_id, model)
+
+    phase_tracker = FrontierStepPhaseTracker(rollout_id, step_id, num_microbatches)
+    phase_tracker.start()
     losses_reduced = run_forward_backward_pass(
         args, dumper_phase_util, data_iterator, model, num_microbatches, num_rollouts
     )
+    phase_tracker.on_fwd_bwd_end()
     if args.enable_sample_ownership_checker:
         local_consumed_identities = SampleIdentityExtractor.get_consumed_sample_identities(
             start_offset=sample_consumption_start,
@@ -789,6 +814,7 @@ def train_one_step(
             valid_step = False
 
     if (not disable_optimizer) and (not args.backend.check_for_nan_in_loss_and_grad):
+        phase_tracker.on_grad_norm_start()
         found_inf_flag = optimizer.prepare_grads()
         if found_inf_flag:
             valid_step = False
@@ -798,6 +824,7 @@ def train_one_step(
                 valid_step &= not (torch.isnan(grad_norm) or torch.isinf(grad_norm))
             else:
                 valid_step &= not (math.isnan(grad_norm) or math.isinf(grad_norm))
+        phase_tracker.on_grad_norm_end()
 
     # CI check: verify only MTP parameters have non-zero gradients when truncation happens
     # This check must happen before optimizer.step() as gradients may be modified during step
@@ -817,7 +844,11 @@ def train_one_step(
     if outcome == TrainStepOutcome.NORMAL:
         dumper_phase_util.finalize(model)
 
+    if _signal_probe is not None and outcome == TrainStepOutcome.NORMAL and valid_step:
+        _signal_probe.on_before_optim_step(rollout_id, step_id, model, None if disable_optimizer else optimizer)
+
     if not disable_optimizer and valid_step:
+        phase_tracker.on_optim_start()
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
         if vars(args.backend).get("qk_clip", False):
@@ -826,6 +857,9 @@ def train_one_step(
             clip_qk(model, log_max_only=False)
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
+        phase_tracker.on_optim_end()
+        if _signal_probe is not None:
+            _signal_probe.on_after_optim_step(rollout_id, step_id, optimizer)
 
     if args.enable_sample_ownership_checker:
         if parallel_state.indep_dp.size == 1:
@@ -836,6 +870,7 @@ def train_one_step(
             )
 
     _zero_grads(model, optimizer, disable_optimizer)
+    phase_tracker.finish(should_log=is_first_replica_megatron_main_rank())
 
     log_structured(
         logger.info,
@@ -869,6 +904,9 @@ def train_one_step(
 def finalize_model_grads_with_empty_cache(
     *args, finalize=finalize_model_grads, chunked_offload_optimizer: MegatronOptimizer | None = None, **kwargs
 ):
+    _tracker = get_active_tracker()
+    if _tracker is not None:
+        _tracker.on_finalize_grads_start()
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     threshold = float(os.environ.get("MILES_FINALIZE_GRADS_EMPTY_CACHE_THRESHOLD", "0.1"))
     if threshold > 0.0:
@@ -881,7 +919,10 @@ def finalize_model_grads_with_empty_cache(
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(args[0])
-    return finalize(*args, **kwargs)
+    result = finalize(*args, **kwargs)
+    if _tracker is not None:
+        _tracker.on_finalize_grads_end()
+    return result
 
 
 def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
@@ -1081,6 +1122,10 @@ def train(
 
             if args.ci_test and not args.ci_disable_kl_checker:
                 check_kl(args, log_dict, step_id, accumulated_step_id)
+
+            _sp_log = get_frontier_signal_probe()
+            if _sp_log is not None:
+                _sp_log.on_step_logged(rollout_id, log_dict)
 
             logger.info(f"{role_tag}step {accumulated_step_id}: {log_dict}")
 
