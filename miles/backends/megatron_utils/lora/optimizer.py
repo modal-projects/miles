@@ -124,6 +124,10 @@ class SlotOptimizer:
             }  # config-access-exempt: attribute selected at runtime from f.name
         )
         config.finalize_optimizer_config()
+        # Multi-LoRA slot parameters are always BF16 adapters; never route them through
+        # FP8 param-gather / grad-buffer sync (which expects non-None model_chunks).
+        config.fp8_param = False
+        config.reuse_grad_buf_for_mxfp8_param_ag = False
         config.timers = None
         base_optimizers = _build_slot_base_optimizers(
             config, model, slot_params, use_gloo_process_groups=args.backend.use_gloo_process_groups
