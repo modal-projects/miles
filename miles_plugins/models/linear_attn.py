@@ -119,12 +119,18 @@ def gdn_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, backend, cu_s
     return out
 
 
+_KDA_ATTENTION_BACKEND: str = "fla"
+
+
+def set_kda_attention_backend(backend: str) -> None:
+    global _KDA_ATTENTION_BACKEND
+    _KDA_ATTENTION_BACKEND = backend
+
+
 def kda_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, gate_lower_bound, cu_seqlens, cp_context):
     """q/k ``[b, s, H, hk]``, v ``[b, s, H, hv]``, decay ``[b, s, H * hv]`` (the low-rank forget gate,
     gated inside the kernel) -> ``[b, s, H, hv]``."""
-    from megatron.training.global_vars import get_args
-
-    if cp_context is None and get_args().linear_attention_backend == "cake":
+    if cp_context is None and _KDA_ATTENTION_BACKEND == "cake":
         from miles_ext_kernels.cake.kda import chunk_kda as cake_chunk_kda
 
         return cake_chunk_kda(
