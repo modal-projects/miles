@@ -156,3 +156,24 @@ def test_qwen3_5_gdn_hosts_name_the_linear_attn_block(tmp_path):
     assert naming.block_prefix(layer, qkv, ["in_proj_qkv"]) == "model.language_model.layers.1.linear_attn."
     out_proj = _weight(layer, "self_attention__linear_attn__out_proj__weight")
     assert naming.block_prefix(layer, out_proj, ["out_proj"]) == "model.language_model.layers.1.linear_attn."
+
+
+def test_converter_naming_unshards_gtp_dim0_rows():
+    """GTP shards host dim-0 across weight-remat ranks; ConverterNaming must reconstruct full rows."""
+    # Qwen3.5 gated QKV: 2 groups * (2*2 + 1 + 1) * head_dim 2 = 24 rows, sharded by GTP=4 -> 6 rows local
+    layer = _layer(1, self_attention__linear_qkv__weight=((6, 8), 0, False))
+    qkv = _weight(layer, "self_attention__linear_qkv__weight")
+    qkv.gtp_remat_size = 4
+    qkv.pad_length = 0
+    naming = ConverterNaming(_GQA_ARGS, "qwen3_5config", tp_size=1, is_hf_name=_ANY)
+    assert naming.block_prefix(layer, qkv, ["q_proj", "k_proj", "v_proj"]) == "model.language_model.layers.0.self_attn."
+
+    # Nonzero pad_length: 24 logical rows padded by 4 -> 28 / 4 = 7 local rows
+    layer_pad = _layer(1, self_attention__linear_qkv__weight=((7, 8), 0, False))
+    qkv_pad = _weight(layer_pad, "self_attention__linear_qkv__weight")
+    qkv_pad.gtp_remat_size = 4
+    qkv_pad.pad_length = 4
+    assert (
+        naming.block_prefix(layer_pad, qkv_pad, ["q_proj", "k_proj", "v_proj"])
+        == "model.language_model.layers.0.self_attn."
+    )

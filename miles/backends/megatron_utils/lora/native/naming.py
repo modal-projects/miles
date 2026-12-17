@@ -12,6 +12,19 @@ import torch.nn as nn
 _EXPERT_INDEX_PATTERN = re.compile(r"\.experts\.\d+\.")
 
 
+def unsharded_dim0(weight: torch.Tensor) -> int:
+    """Logical dim-0 size of a host weight, undoing Megatron 0.22 GTP/EGTP row sharding when active."""
+    gtp_size = getattr(
+        weight, "gtp_remat_size", 1
+    )  # config-access-exempt: Megatron 0.22 GTP-sharded params carry gtp_remat_size
+    if gtp_size <= 1:
+        return weight.shape[0]
+    pad = int(
+        getattr(weight, "pad_length", 0) or 0
+    )  # config-access-exempt: Megatron 0.22 GTP-sharded params carry optional pad_length
+    return weight.shape[0] * gtp_size - pad
+
+
 class HFNaming(Protocol):
     def block_prefix(self, layer: nn.Module, host_weight: nn.Parameter, leaves: Sequence[str]) -> str:
         """HF prefix of the block whose projections ``leaves`` the host weight carries, e.g. ``model.layers.3.self_attn.``."""
@@ -68,6 +81,8 @@ class ConverterNaming:
 
     def _global_shape(self, weight: nn.Parameter) -> list[int]:
         shape = list(weight.shape)
+        if shape:
+            shape[0] = unsharded_dim0(weight)
         # MCore marks only expert params allreduce=False; they shard over expert TP, pinned to 1 here
         if weight.tensor_model_parallel and getattr(
             weight, "allreduce", True
