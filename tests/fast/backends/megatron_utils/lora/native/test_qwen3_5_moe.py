@@ -25,11 +25,14 @@ HF_MODULES = [f"{LAYER}self_attn.q_proj", f"{LAYER}mlp.experts.gate_up_proj", f"
 class _GroupedLinear(nn.Module):
     def __init__(self, out_features, in_features):
         super().__init__()
+        self.params_dtype = torch.float32
+        self.in_features = in_features
+        self.out_features = out_features
         for index in range(EXPERTS):
             self.register_parameter(f"weight{index}", nn.Parameter(torch.randn(out_features, in_features)))
 
 
-def _moe(targets):
+def _moe(targets, *, shared_outer=True):
     moe = nn.Module()
     moe.config = SimpleNamespace(moe_ffn_hidden_size=INTERMEDIATE)
     moe.experts = nn.Module()
@@ -37,7 +40,13 @@ def _moe(targets):
     moe.experts.linear_fc1 = _GroupedLinear(2 * INTERMEDIATE, HIDDEN)
     moe.experts.linear_fc2 = _GroupedLinear(HIDDEN, INTERMEDIATE)
     context = AttachContext(
-        lora=LoRAConfig(rank=RANK, alpha=4, dropout=0.0, target_modules=tuple(targets)),
+        lora=LoRAConfig(
+            rank=RANK,
+            alpha=4,
+            dropout=0.0,
+            target_modules=tuple(targets),
+            experts_shared_outer_loras=shared_outer,
+        ),
         transformer_config=SimpleNamespace(hidden_size=HIDDEN, sequence_parallel=False),
         tp_size=1,
         tp_rank=0,
@@ -72,6 +81,25 @@ def test_packed_expert_targets_attach_adapters_exported_under_the_expert_leaves(
     assert exported[f"{experts}down_proj.lora_B.weight"].shape == (1, HIDDEN, RANK)
 
 
+def test_independent_expert_factors_export_per_expert_shapes():
+    moe, attached = _moe([GATE_UP, DOWN], shared_outer=False)
+    exported = dict(export_lora_hf_named(iter_adapters([moe])))
+
+    assert attached == 2
+    experts = f"{LAYER}mlp.experts."
+    assert exported[f"{experts}gate_proj.lora_A.weight"].shape == (EXPERTS, RANK, HIDDEN)
+    assert exported[f"{experts}up_proj.lora_B.weight"].shape == (EXPERTS, INTERMEDIATE, RANK)
+    assert exported[f"{experts}down_proj.lora_A.weight"].shape == (EXPERTS, RANK, INTERMEDIATE)
+    assert exported[f"{experts}down_proj.lora_B.weight"].shape == (EXPERTS, HIDDEN, RANK)
+
+
+def test_each_packed_target_selects_its_own_projection():
+    moe, attached = _moe([GATE_UP])
+
+    assert attached == 1
+    assert hasattr(moe.experts, "lora_fc1_adapter") and not hasattr(moe.experts, "lora_fc2_adapter")
+
+
 def _resolve(targets, *, shared_outer):
     return resolve_adapter_targets(
         {"model_type": "qwen3_6_moe"},
@@ -82,10 +110,9 @@ def _resolve(targets, *, shared_outer):
     )
 
 
-def test_routed_expert_targets_need_the_shared_outer_layout_and_both_projections():
+def test_routed_expert_targets_allow_shared_outer_and_independent_and_need_both_projections():
     assert _resolve([Q_PROJ], shared_outer=False) == [Q_PROJ]
     assert {GATE_UP, DOWN} <= set(_resolve([Q_PROJ, GATE_UP, DOWN], shared_outer=True))
-    with pytest.raises(AssertionError, match="pass --experts-shared-outer-loras"):
-        _resolve([Q_PROJ, GATE_UP, DOWN], shared_outer=False)
+    assert {GATE_UP, DOWN} <= set(_resolve([Q_PROJ, GATE_UP, DOWN], shared_outer=False))
     with pytest.raises(AssertionError, match="gate/up and down selected together"):
         _resolve([Q_PROJ, GATE_UP], shared_outer=True)

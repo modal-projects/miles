@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import functools
 
 import torch
 import torch.nn as nn
 
+from miles.backends.megatron_utils.lora.native.modules.expert_slots import (
+    NativeMultiLoRAExpertAdapter,
+    install_expert_slot_routing,
+)
 from miles.backends.megatron_utils.lora.native.modules.linear import attach_adapter_forward, attach_delta_forward
 from miles.backends.megatron_utils.lora.native.modules.moe import (
     LoRAGroupedFC1,
@@ -19,7 +24,7 @@ from miles.backends.megatron_utils.lora.native.spec.layout import unsharded_dim0
 
 
 class GroupedExpertsSpec:
-    """Shared-outer routed experts (shared A / per-expert B for gate/up, the reverse for down).
+    """Grouped routed experts with independent factors or shared hidden-side factors.
 
     The adapter widths come from the grouped host weights, so latent MoEs need no extra
     table entry. Shared experts stored as a list of sub-experts get one adapter over all of
@@ -50,12 +55,12 @@ class GroupedExpertsSpec:
         experts = mlp.experts
         fc1, fc2 = experts.linear_fc1, experts.linear_fc2
         common = dict(
-            context=context,
             num_local_experts=experts.num_local_experts,
             moe_intermediate=config.moe_ffn_hidden_size,
             is_ep=parallel_state.get_expert_model_parallel_world_size() > 1,
         )
         count = 0
+        slotted = []
         fc1_ref, fc2_ref = fc1.weight0, fc2.weight0
         fc1_width = fc1_ref.shape[1]
         if fc1_ref.dtype == torch.uint8:
@@ -78,29 +83,37 @@ class GroupedExpertsSpec:
             fc1_selectors = ["gate_up_proj"]
         else:
             fc1_selectors = [f"0.{leaf}" for leaf in self.gate_up_hf_leaves]
+            selected = [context.lora.selects(f"{fc1_prefix}{selector}") for selector in fc1_selectors]
+            assert len(set(selected)) == 1, f"{fc1_prefix}: select the expert gate and up projections together"
         if any(context.lora.selects(f"{fc1_prefix}{selector}") for selector in fc1_selectors):
-            experts.lora_fc1_adapter = LoRAGroupedFC1(
+            build_fc1 = functools.partial(
+                LoRAGroupedFC1,
                 hf_prefix=fc1_prefix,
                 hf_leaves=self.gate_up_hf_leaves,
                 reference=fc1_ref,
                 width=fc1_width,
                 **common,
             )
+            experts.lora_fc1_adapter = _build_expert_adapter(build_fc1, context, slotted)
             attach_adapter_forward(fc1, experts.lora_fc1_adapter)
             count += 1
         fc2_prefix = context.naming.block_prefix(layer, fc2.weight0, [self.down_hf_leaf])
         fc2_selector = "down_proj" if self.packed_targets else f"0.{self.down_hf_leaf}"
         if context.lora.selects(f"{fc2_prefix}{fc2_selector}"):
-            experts.lora_fc2_adapter = LoRAGroupedFC2(
+            build_fc2 = functools.partial(
+                LoRAGroupedFC2,
                 hf_prefix=fc2_prefix,
                 hf_leaf=self.down_hf_leaf,
                 reference=fc2_ref,
                 width=unsharded_dim0(fc2.weight0),
                 **common,
             )
+            experts.lora_fc2_adapter = _build_expert_adapter(build_fc2, context, slotted)
             attach_adapter_forward(fc2, experts.lora_fc2_adapter)
             count += 1
 
+        if slotted:
+            install_expert_slot_routing(mlp, slotted)
         shared = getattr(
             mlp, "shared_experts", None
         )  # absent on MoEs without shared experts  # config-access-exempt: MoE implementations may omit shared experts
@@ -190,6 +203,12 @@ class ErgoExpertsSpec:
         return count
 
 
+class HFGroupedExpertsSpec(GroupedExpertsSpec):
+    gate_up_hf_leaves = ("gate_proj", "up_proj")
+    down_hf_leaf = "down_proj"
+    hf_block_pattern = r"mlp\.experts\.(?:\d+|\*)"
+
+
 class DeepSeekV4GroupedExpertsSpec(GroupedExpertsSpec):
     """DeepSeek-V4's routed experts under the raw converter's names, ``ffn.experts.<n>.w1``/``w3`` (gate/up) and
     ``w2``."""
@@ -197,5 +216,20 @@ class DeepSeekV4GroupedExpertsSpec(GroupedExpertsSpec):
     hf_block_pattern = r"ffn\.experts\.(?:\d+|\*)"
 
 
+DeepSeekV4ExpertsSpec = DeepSeekV4GroupedExpertsSpec
+
+
 def _sub_expert_delta(delta, index: int, x: torch.Tensor, host: nn.Module, *_host_args) -> torch.Tensor:
     return delta(x, host, index)
+
+
+def _build_expert_adapter(build, context: AttachContext, slotted: list[NativeMultiLoRAExpertAdapter]):
+    if context.lora.num_slots is None:
+        return build(context=context)
+    adapters = [
+        build(context=replace(context, lora=replace(context.lora, seed=context.lora.seed + slot)))
+        for slot in range(context.lora.num_slots)
+    ]
+    adapter = NativeMultiLoRAExpertAdapter(adapters, context)
+    slotted.append(adapter)
+    return adapter

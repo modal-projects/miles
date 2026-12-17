@@ -23,6 +23,7 @@ class LoRAConfig:
     a_init_method: str = "xavier"
     num_slots: int | None = None
     seed: int = 0
+    experts_shared_outer_loras: bool = True
 
     @property
     def scale(self) -> float:
@@ -43,4 +44,5 @@ class LoRAConfig:
             a_init_method=args.lora_A_init_method,
             num_slots=args.multi_lora_n_adapters if args.multi_lora else None,
             seed=args.backend.seed,
+            experts_shared_outer_loras=args.experts_shared_outer_loras,
         )

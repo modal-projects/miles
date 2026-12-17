@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from miles.backends.megatron_utils.lora.native.naming import _EXPERT_INDEX_PATTERN, DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
@@ -33,6 +33,7 @@ from miles.backends.megatron_utils.lora.native.spec.moe import (
     DeepSeekV4GroupedExpertsSpec,
     ErgoExpertsSpec,
     GroupedExpertsSpec,
+    HFGroupedExpertsSpec,
     PackedGroupedExpertsSpec,
 )
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
@@ -153,6 +154,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
     # HF GLM-4 keeps gate/up fused in one gate_up_proj module
     glm4 = _arch_spec(GQAAttentionSpec(), mlp=FusedGateUpMLPSpec())
     mla = _arch_spec(MLAAttentionSpec())
+    gqa_moe = replace(gqa, experts=HFGroupedExpertsSpec())
+    mla_moe = replace(mla, experts=HFGroupedExpertsSpec())
     hybrid = _arch_spec(HybridGQAGDNAttentionSpec(), has_linear_attention_layers=True)
     qwen3_5 = _arch_spec(
         HybridGQAGDNAttentionSpec(), has_linear_attention_layers=True, linear_attention=Qwen35GDNSpec()
@@ -168,17 +171,17 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "llama": gqa,
         "qwen2": gqa,
         "qwen3": gqa,
-        "qwen3_moe": gqa,
+        "qwen3_moe": gqa_moe,
         "mimo": gqa,
         "glm4": glm4,
-        "glm4_moe": gqa,
+        "glm4_moe": gqa_moe,
         "qwen3_5": qwen3_5,
         "qwen3_5_moe": qwen3_5_moe,
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5_moe,
-        "qwen3_next": hybrid,
-        "deepseek_v3": mla,
-        "deepseek_v32": mla,
+        "qwen3_next": replace(hybrid, experts=HFGroupedExpertsSpec()),
+        "deepseek_v3": mla_moe,
+        "deepseek_v32": mla_moe,
         # its converter names the output head `head`, which no adapter here has been validated on
         "deepseek_v41": _arch_spec(
             DeepSeekV41AttentionSpec(),
@@ -186,12 +189,12 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
             lm_head=None,
             experts=DeepSeekV4GroupedExpertsSpec(),
         ),
-        "glm4_moe_lite": mla,
-        "glm_moe_dsa": mla,
+        "glm4_moe_lite": mla_moe,
+        "glm_moe_dsa": mla_moe,
         "glm5_next": _glm5_next_arch_spec(),
-        "kimi_k2": mla,
-        "kimi_k25": mla,
-        "joyai_llm_flash": mla,
+        "kimi_k2": mla_moe,
+        "kimi_k25": mla_moe,
+        "joyai_llm_flash": mla_moe,
         "kimi_k3": _kimi_k3_arch_spec(),
         # K3.1 adds a frozen DSA indexer; the adapted projections are K3's
         "kimi_k31": _kimi_k3_arch_spec(),
@@ -244,12 +247,15 @@ def resolve_adapter_targets(
         "or use --megatron-to-hf-mode bridge"
     )
     _model_type, spec = resolve_config_spec(hf_config)
-    assert (
-        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras == spec.experts.shared_outer
-    ), (
-        f"native {spec.name} LoRA trains {'shared-outer' if spec.experts.shared_outer else 'per-expert'} expert "
-        f"adapters; {'pass' if spec.experts.shared_outer else 'drop'} --experts-shared-outer-loras"
-    )
+    if _selects_experts(spec, hf_modules, hf_targets):
+        if not spec.experts.shared_outer:
+            assert (
+                not experts_shared_outer_loras
+            ), f"native {spec.name} LoRA trains per-expert expert adapters; drop --experts-shared-outer-loras"
+        elif spec.fixed_targets is not None:
+            assert (
+                experts_shared_outer_loras
+            ), f"native {spec.name} LoRA trains shared-outer expert adapters; pass --experts-shared-outer-loras"
     if spec.fixed_targets is not None:
         _assert_fixed_target_layout(spec, hf_config, hf_targets)
         return spec.fixed_targets.serving(hf_targets)
