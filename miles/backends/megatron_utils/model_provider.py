@@ -325,13 +325,18 @@ def get_model_provider_func(
         build_model_context_args = {}
         if args.backend.fp8_param_gather:
             try:
+                from megatron.core.fp8_utils import get_fp8_recipe
                 from transformer_engine.pytorch import fp8_model_init
 
                 build_model_context = fp8_model_init
                 build_model_context_args["enabled"] = True
 
+                fp8_init_params = inspect.signature(fp8_model_init).parameters
+                if "recipe" in fp8_init_params and config.fp8:
+                    build_model_context_args["recipe"] = get_fp8_recipe(config)
+
                 # Check if fp8_model_init supports preserve_high_precision_init_val
-                if "preserve_high_precision_init_val" in inspect.signature(fp8_model_init).parameters:
+                if "preserve_high_precision_init_val" in fp8_init_params:
                     build_model_context_args["preserve_high_precision_init_val"] = True
             except Exception as e:
                 raise RuntimeError(

@@ -363,19 +363,58 @@ def enable_forward_pre_hook(model_chunks: Sequence[DDP]) -> None:
         model_chunk.enable_forward_pre_hook()
 
 
-def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = True) -> None:
+def disable_forward_pre_hook(
+    model_chunks: Sequence[DDP], param_sync: bool = True, optimizer: MegatronOptimizer | None = None
+) -> None:
     """Disable forward pre-hooks for provided DDP-wrapped model chunks (idempotent).
 
     Args:
         model_chunks (Sequence[DDP]): Sequence of DDP modules to disable hooks on.
         param_sync (bool): Whether to synchronize parameters when disabling.
+        optimizer (MegatronOptimizer | None): Optional optimizer staged before explicit param sync
+            (required when ``reuse_grad_buf_for_mxfp8_param_ag`` shares param/grad buffers).
     """
+    if param_sync and optimizer is not None:
+        prepare_fn = getattr(
+            optimizer, "prepare_model_params_for_param_sync", None
+        )  # config-access-exempt: Megatron DistributedOptimizer / ChainedOptimizer optional MXFP8 hook
+        if callable(prepare_fn):
+            prepare_fn()
     for model_chunk in model_chunks:
         assert isinstance(model_chunk, DDP)
         handles = vars(model_chunk).get("remove_forward_pre_hook_handles")
         if isinstance(handles, dict) and not handles:
             continue
         model_chunk.disable_forward_pre_hook(param_sync=param_sync)
+
+
+def _stage_mxfp8_overlap_params(
+    model: Sequence[DDP], optimizer: MegatronOptimizer | None, disable_optimizer: bool
+) -> None:
+    """Repopulate shared MXFP8 param/grad buffer after ``_zero_grads`` when pre-hooks are active.
+
+    Mirrors Megatron-LM ``training.py``: when ``reuse_grad_buf_for_mxfp8_param_ag`` and
+    ``overlap_param_gather`` are both enabled, ``zero_grad_buffer()`` clears the aliased
+    parameter buffer and must be followed by ``_copy_main_params_to_param_buffer()`` before
+    the forward pre-hook all-gather executes.
+    """
+    if disable_optimizer or optimizer is None or not model:
+        return
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    handles = vars(model[0]).get("remove_forward_pre_hook_handles")
+    if not handles:
+        return
+    optimizer_instances = getattr(
+        optimizer, "chained_optimizers", [optimizer]
+    )  # config-access-exempt: Megatron ChainedOptimizer exposes sub-optimizers via chained_optimizers
+    for optim_instance in optimizer_instances:
+        if (
+            isinstance(optim_instance, DistributedOptimizer)
+            and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+            and optim_instance.ddp_config.overlap_param_gather
+        ):
+            optim_instance._copy_main_params_to_param_buffer()
 
 
 def should_disable_forward_pre_hook(args: TrainerConfig) -> bool:
@@ -743,6 +782,7 @@ def train_one_step(
     if chunked_offload and not pre_forward_param_sync:
         optimizer.offload_optimizer_state_for_forward()
     _zero_grads(model, optimizer, disable_optimizer)
+    _stage_mxfp8_overlap_params(model, optimizer, disable_optimizer)
     if pre_forward_param_sync:
         optimizer.ensure_master_weights_for_pre_forward_param_sync()
         optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
@@ -1141,7 +1181,7 @@ def train(
 
     # Close out pre-hooks if using distributed optimizer and overlapped param gather.
     if pre_hook_enabled:
-        disable_forward_pre_hook(model)
+        disable_forward_pre_hook(model, optimizer=None if disable_optimizer else optimizer)
 
     if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
         optimizer.offload_optimizer_state_for_forward()
@@ -1178,7 +1218,7 @@ def save(
     restore_forward_pre_hook = False
     if should_disable_forward_pre_hook(args):
         restore_forward_pre_hook = any(bool(vars(m).get("remove_forward_pre_hook_handles")) for m in model)
-        disable_forward_pre_hook(model)
+        disable_forward_pre_hook(model, optimizer=optimizer)
     if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
         optimizer.synchronize_optimizer_state_for_checkpoint()
 
