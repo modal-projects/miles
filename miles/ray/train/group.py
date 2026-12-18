@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import RanksFailedError, SnapshotIdMismatchError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
@@ -580,6 +581,45 @@ class TrainerController:
             tenant_digest=tenant_digest,
             parametrization_fields=parametrization_fields,
         )
+
+    async def capture_slot_checkpoint(
+        self, slot: int, snapshot_id: str, parametrization_fields: dict, include_optimizer: bool = True
+    ) -> list:
+        return await self._execute_slots(
+            "capture_slot_checkpoint",
+            slot=slot,
+            snapshot_id=snapshot_id,
+            parametrization_fields=parametrization_fields,
+            include_optimizer=include_optimizer,
+        )
+
+    async def persist_slot_checkpoint(
+        self, snapshot_id: str, directory: str, timeout: float | None = None, **kwargs
+    ) -> list:
+        (cell,) = self._cells
+        assert cell.is_alive, "the Tinker trainer cell is unavailable"
+        return await cell.execute(
+            "persist_slot_checkpoint",
+            kill_on_failure=True,
+            agreed_error_types=(RanksFailedError, SnapshotIdMismatchError),
+            timeout=timeout,
+            snapshot_id=snapshot_id,
+            directory=directory,
+            **kwargs,
+        )
+
+    async def execute_slot_rank0(
+        self, fn_name: str, *, timeout: float | None = None, **kwargs
+    ) -> Any:
+        """Invoke a single-rank method on rank 0 of the multi-LoRA trainer cell."""
+        (cell,) = self._cells
+        assert cell.is_alive, "the Tinker trainer cell is unavailable"
+        rank0 = cell._get_worker_handles()[0]
+        call = getattr(rank0, fn_name)(**kwargs)
+        return await (call if timeout is None else asyncio.wait_for(call, timeout=timeout))
+
+    async def drop_slot_checkpoint(self, snapshot_id: str) -> list:
+        return await self._execute_slots("drop_slot_checkpoint", snapshot_id=snapshot_id)
 
     async def export_slot(
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict

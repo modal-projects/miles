@@ -244,6 +244,31 @@ class MilesBackend:
         )
         return worker_results[0]
 
+    async def capture_slot_checkpoint(
+        self, slot: int, snapshot_id: str, parametrization_fields: dict, *, include_optimizer: bool = True
+    ) -> dict:
+        worker_results = await self.trainer.capture_slot_checkpoint(
+            slot=slot,
+            snapshot_id=snapshot_id,
+            parametrization_fields=parametrization_fields,
+            include_optimizer=include_optimizer,
+        )
+        return worker_results[0]
+
+    async def persist_slot_checkpoint(
+        self, snapshot_id: str, directory: str, *, timeout: float | None = None, **kwargs
+    ) -> str:
+        worker_results = await self.trainer.persist_slot_checkpoint(
+            snapshot_id=snapshot_id,
+            directory=directory,
+            timeout=timeout,
+            **kwargs,
+        )
+        return worker_results[0]
+
+    async def drop_slot_checkpoint(self, snapshot_id: str) -> None:
+        await self.trainer.drop_slot_checkpoint(snapshot_id=snapshot_id)
+
     async def export_slot(
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
     ) -> UncommittedAdapterDir:

@@ -1,5 +1,6 @@
 """``adapter_state/``: fp32 adapter weights, Adam moments and step as plain DCP, keyed by HF module path."""
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,15 +79,19 @@ def gloo_group():
     return get_gloo_group() if dist.is_initialized() else None
 
 
+def _resolve_group(group: dist.ProcessGroup | None = None):
+    return gloo_group() if group is None else group
+
+
 def is_rank0() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
-def broadcast_from_rank0(value):
+def broadcast_from_rank0(value, *, group: dist.ProcessGroup | None = None):
     if not dist.is_initialized():
         return value
     box = [value]
-    dist.broadcast_object_list(box, src=0, group=gloo_group())
+    dist.broadcast_object_list(box, src=0, group=_resolve_group(group))
     return box[0]
 
 
@@ -94,7 +99,11 @@ class RanksFailedError(RuntimeError):
     pass
 
 
-def raise_if_any_rank_failed(error: BaseException | None) -> None:
+class SnapshotIdMismatchError(ValueError):
+    pass
+
+
+def raise_if_any_rank_failed(error: BaseException | None, *, group: dist.ProcessGroup | None = None) -> None:
     if isinstance(error, RanksFailedError):
         # every rank raised it from the same agreement; gathering it again would nest N copies of it
         raise error
@@ -103,7 +112,7 @@ def raise_if_any_rank_failed(error: BaseException | None) -> None:
         errors = [None] * dist.get_world_size()
         # waits for every rank; a rank-local failure must not leave the others in a collective
         dist.all_gather_object(
-            errors, None if error is None else f"{type(error).__name__}: {error}", group=gloo_group()
+            errors, None if error is None else f"{type(error).__name__}: {error}", group=_resolve_group(group)
         )
     ranks_by_error = {}
     for rank, e in enumerate(errors):
@@ -117,22 +126,31 @@ def raise_if_any_rank_failed(error: BaseException | None) -> None:
 
 
 @contextmanager
-def agree_on_failure_context():
+def agree_on_failure_context(*, group: dist.ProcessGroup | None = None):
     """Every rank leaves together: a failure on any rank raises ``RanksFailedError`` on all of them."""
-    error = None
+    error: BaseException | None = None
     try:
         yield
-    except Exception as exc:
+    except BaseException as exc:
         error = exc
-    raise_if_any_rank_failed(error)
+    raise_if_any_rank_failed(error, group=group)
 
 
-def _agree_on_step(step: int | None) -> int:
+def agree_on_snapshot_id(snapshot_id: str, *, group: dist.ProcessGroup | None = None) -> None:
+    if not dist.is_initialized():
+        return
+    ids = [None] * dist.get_world_size()
+    dist.all_gather_object(ids, snapshot_id, group=_resolve_group(group))
+    if len(set(ids)) != 1:
+        raise SnapshotIdMismatchError(f"ranks disagree on snapshot_id: {ids}")
+
+
+def _agree_on_step(step: int | None, *, group: dist.ProcessGroup | None = None) -> int:
     steps = [step]
     if dist.is_initialized():
         steps = [None] * dist.get_world_size()
         # every rank joins, including ranks without parameters, so the collective cannot hang
-        dist.all_gather_object(steps, step, group=gloo_group())
+        dist.all_gather_object(steps, step, group=_resolve_group(group))
     known = {s for s in steps if s is not None}
     assert len(known) <= 1, f"ranks disagree on the optimizer step: {steps}"
     return known.pop() if known else 0
@@ -189,9 +207,9 @@ def _sharded(specs: list[LocalShardSpec], tensors: list[torch.Tensor]) -> Sharde
 
 
 def _state_dict(state: AdapterState, *, for_save: bool) -> dict:
-    boxes = [(spec.key, spec.offsets) for spec in state.shard_specs]
     # a key's blocks become one ShardedTensor's shards: the same box twice is one shard a load fills only once
-    duplicated = sorted({key for key, offsets in boxes if boxes.count((key, offsets)) > 1})
+    counts = Counter((spec.key, spec.offsets) for spec in state.shard_specs)
+    duplicated = sorted({key for (key, _), count in counts.items() if count > 1})
     assert not duplicated, f"this rank holds several blocks of {duplicated} at the same offsets"
     distributed = dist.is_initialized()
     state_dict = {}
@@ -201,9 +219,16 @@ def _state_dict(state: AdapterState, *, for_save: bool) -> dict:
             name = f"{spec.key}.{suffix}"
             if not distributed:
                 assert spec.is_full(), f"{name}: a non-distributed run must hold whole tensors"
-                state_dict[name] = tensor
+                state_dict[name] = (
+                    tensor.detach().to(device="cpu", copy=True).contiguous() if for_save else tensor
+                )
             elif spec.is_primary or not for_save:
-                pieces_by_name.setdefault(name, []).append((spec, tensor.cpu().contiguous() if for_save else tensor))
+                pieces_by_name.setdefault(name, []).append(
+                    (
+                        spec,
+                        tensor.detach().to(device="cpu", copy=True).contiguous() if for_save else tensor,
+                    )
+                )
         for name, pieces in pieces_by_name.items():
             specs, local_tensors = zip(*pieces, strict=True)
             assert len({spec.global_shape for spec in specs}) == 1, f"{name}: pieces disagree on the global shape"
@@ -211,29 +236,58 @@ def _state_dict(state: AdapterState, *, for_save: bool) -> dict:
     return state_dict
 
 
-def _agreed_state_dict(state: AdapterState, *, for_save: bool) -> dict:
-    with agree_on_failure_context():
+def _state_dict_nbytes(state_dict: dict) -> int:
+    total = 0
+    for value in state_dict.values():
+        if isinstance(value, ShardedTensor):
+            total += sum(shard.tensor.numel() * shard.tensor.element_size() for shard in value.local_shards())
+        elif isinstance(value, torch.Tensor):
+            total += value.numel() * value.element_size()
+    return total
+
+
+def _agreed_state_dict(state: AdapterState, *, for_save: bool, group: dist.ProcessGroup | None = None) -> dict:
+    with agree_on_failure_context(group=group):
         state_dict = _state_dict(state, for_save=for_save)
     return state_dict
 
 
-def _save_adapter_state(directory: Path, state: AdapterState) -> None:
-    state_dict = _agreed_state_dict(state, for_save=True)
-    step = _agree_on_step(state.step)
-    if is_rank0():
-        state_dict[STEP_KEY] = torch.tensor(step, dtype=torch.int64)
+def _prepare_save_state_dict(state: AdapterState, *, group: dist.ProcessGroup | None = None) -> tuple[dict, int]:
+    state_dict = _agreed_state_dict(state, for_save=True, group=group)
+    step = _agree_on_step(state.step, group=group)
+    return state_dict, step
+
+
+def _write_prepared_state_dict(
+    directory: Path, state_dict: dict, step: int, *, group: dist.ProcessGroup | None = None
+) -> None:
+    with agree_on_failure_context(group=group):
+        save_dict = dict(state_dict)
+        if is_rank0():
+            save_dict[STEP_KEY] = torch.tensor(step, dtype=torch.int64, device="cpu")
+    storage_writer = dcp.FileSystemWriter(
+        directory / ADAPTER_STATE_DIRNAME,
+        # Snapshot tensors are already on CPU; disable CUDA copy-ahead so a
+        # background thread never allocates a primary CUDA context on cuda:0.
+        per_thread_copy_ahead=0,
+    )
     dcp.save(
-        state_dict,
-        checkpoint_id=directory / ADAPTER_STATE_DIRNAME,
-        process_group=gloo_group(),
+        save_dict,
+        storage_writer=storage_writer,
+        process_group=_resolve_group(group),
         no_dist=not dist.is_initialized(),
     )
+
+
+def _save_adapter_state(directory: Path, state: AdapterState, *, group: dist.ProcessGroup | None = None) -> None:
+    state_dict, step = _prepare_save_state_dict(state, group=group)
+    _write_prepared_state_dict(directory, state_dict, step, group=group)
 
 
 def _load_adapter_state(directory: Path, template: AdapterState) -> int:
     """Fill ``template``'s tensors in place (its local shards are those tensors); returns the saved step."""
     state_dict = _agreed_state_dict(template, for_save=False)
-    state_dict[STEP_KEY] = torch.tensor(0, dtype=torch.int64)
+    state_dict[STEP_KEY] = torch.tensor(0, dtype=torch.int64, device="cpu")
     dcp.load(
         state_dict,
         checkpoint_id=directory / ADAPTER_STATE_DIRNAME,

@@ -294,7 +294,21 @@ class TestConcurrencyGroups:
         args = _make_args(use_fault_tolerance=True)
         (spec,) = specs_trainer(args)
 
-        assert spec.concurrency_groups == {"heartbeat_status": 1, "default": 1, "fault_injector": 1, "kill_self": 1}
+        assert spec.concurrency_groups == {
+            "heartbeat_status": 1,
+            "default": 1,
+            "fault_injector": 1,
+            "kill_self": 1,
+            "checkpoint_io": 1,
+            "sampler_io": 1,
+        }
+
+    def test_multi_lora_enables_trainer_concurrency_groups(self):
+        """Multi-LoRA enables checkpoint_io and sampler_io concurrency groups even without fault tolerance."""
+        args = _make_args(multi_lora=True)
+        (spec,) = specs_trainer(args)
+
+        assert spec.concurrency_groups == TRAINER_CONCURRENCY_GROUPS
 
     def test_a_run_without_fault_tolerance_gets_a_plain_actor(self):
         """A threaded trainer actor runs NCCL setup off the main thread and deadlocked a non-FT run."""
