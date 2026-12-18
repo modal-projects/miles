@@ -11,7 +11,7 @@ from tests.fast.backends.megatron_utils.lora.native.naming_stub import named
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS
 from miles.backends.megatron_utils.lora.native.registry import resolve_adapter_targets as _resolve_adapter_targets
-from miles.backends.megatron_utils.lora.native.registry import validate_native_lora_args
+from miles.backends.megatron_utils.lora.native.registry import resolve_config_spec, validate_native_lora_args
 from miles.backends.megatron_utils.lora.native.spec.attention import GQAAttentionSpec, MLAAttentionSpec
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
@@ -153,6 +153,11 @@ class TestInklingSpec:
         assert spec.attention.supported_targets == {"wq_du", "wk_dv", "wv_dv", "wr_du", "wo_ud"}
         assert spec.mlp.supported_targets == {"gate_up_proj", "down_proj"}
         assert spec.experts is not None and spec.lm_head is not None
+
+
+@pytest.mark.parametrize("text_type, wrapped_type", [("qwen3_5_text", "qwen3_5"), ("qwen3_5_moe_text", "qwen3_5_moe")])
+def test_text_only_qwen3_5_checkpoints_resolve_to_the_multimodal_spec(text_type, wrapped_type):
+    assert resolve_config_spec({"model_type": text_type}) == (text_type, MODEL_SPECS[wrapped_type])
 
 
 # Newer checkpoints declare model_type inkling2; older ones inkling2_mm_model.
