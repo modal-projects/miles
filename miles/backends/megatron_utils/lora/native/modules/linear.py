@@ -36,7 +36,20 @@ _LORA_A_INITS = {
 }
 
 
-def _initialize_lora_a(tensor: torch.Tensor, method: str) -> None:
+def _initialize_lora_a(tensor: torch.Tensor, method: str, input_shard: tuple[int, int] | None = None) -> None:
+    """Draw A in place. ``input_shard`` = (tp_rank, tp_size) when ``tensor`` holds one rank's slice of A's input
+    (last) dim: the whole A is drawn and the slice kept, so on a stream every rank shares, the TP layout changes neither
+    A's values nor its fan-in. Defaults to the tag ``new_lora_parameter`` leaves on the parameter."""
+    if input_shard is None:
+        input_shard = getattr(
+            tensor, "_lora_a_input_shard", None
+        )  # config-access-exempt: optional tag set by new_lora_parameter
+    if input_shard is not None and input_shard[1] > 1:
+        tp_rank, tp_size = input_shard
+        whole = torch.empty(*tensor.shape[:-1], tensor.shape[-1] * tp_size, dtype=tensor.dtype, device=tensor.device)
+        _initialize_lora_a(whole, method, (0, 1))
+        tensor.copy_(whole.chunk(tp_size, dim=-1)[tp_rank])
+        return
     for matrix in tensor.reshape(-1, *tensor.shape[-2:]):
         _LORA_A_INITS[method](matrix)
 
@@ -48,14 +61,19 @@ def new_lora_parameter(
     init: str,
     grad_sum_group: str | None = None,
     partition_dim: int | None = None,
+    input_shard: tuple[int, int] | None = None,
 ) -> nn.Parameter:
-    """Create an adapter parameter matching the base weight's dtype and device."""
+    """Create an adapter parameter matching the base weight's dtype and device.
+
+    ``input_shard`` (tp_rank, tp_size) marks an A whose input dim is TP-sharded; see ``_initialize_lora_a``."""
     tensor = torch.empty(*shape, dtype=reference.dtype, device=reference.device)
     if init == "zero":
         tensor.zero_()
     else:
-        _initialize_lora_a(tensor, init)
+        _initialize_lora_a(tensor, init, input_shard)
     parameter = nn.Parameter(tensor)
+    if input_shard is not None:
+        parameter._lora_a_input_shard = input_shard
     parameter.tensor_model_parallel = partition_dim is not None
     parameter.partition_dim = partition_dim if partition_dim is not None else -1
     parameter.partition_stride = 1
@@ -220,6 +238,7 @@ class LoRALinear(PhasedLoRAAdapter):
                 init=context.lora.a_init_method,
                 grad_sum_group=a_grad_group,
                 partition_dim=1 if self.layout == ShardLayout.ROW else None,
+                input_shard=(context.tp_rank, context.tp_size) if self.layout == ShardLayout.ROW else None,
             ),
         )
         self.register_parameter(

@@ -280,7 +280,13 @@ class LoRASharedExpertsAdapter(NativeLoRAAdapter):
         )
         self.register_parameter(
             "w2_A",
-            new_lora_parameter(fc2_reference, (num_shared, rank, local_intermediate), init=context.lora.a_init_method),
+            new_lora_parameter(
+                fc2_reference,
+                (num_shared, rank, local_intermediate),
+                init=context.lora.a_init_method,
+                # the shared experts' intermediate is TP-sharded
+                input_shard=(context.tp_rank, context.tp_size),
+            ),
         )
         self.register_parameter(
             "w2_B",
