@@ -35,6 +35,7 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         moe_aux_loss_coeff=0.75,
     )
     same_name_fields = set(vars(args.backend)) - {
+        "cp_comm_type",
         "dsa_kernel_backend",
         "decoder_first_pipeline_num_layers",
         "decoder_last_pipeline_num_layers",

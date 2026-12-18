@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from miles.utils.args.runtime import TrainerConfig
+from miles.utils.megatron_bridge_utils import apply_training_precision
 
 
 @pytest.fixture
@@ -44,7 +45,7 @@ def apply_bridge_runtime_config() -> Callable:
     function = next(
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_apply_bridge_runtime_config"
     )
-    namespace = {"argparse": argparse, "TrainerConfig": TrainerConfig}
+    namespace = {"argparse": argparse, "TrainerConfig": TrainerConfig, "apply_training_precision": apply_training_precision}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     return namespace["_apply_bridge_runtime_config"]
 
@@ -58,8 +59,11 @@ def runtime_args() -> argparse.Namespace:
         expert_tensor_parallel_size=1,
         sequence_parallel=False,
         context_parallel_size=1,
+        cp_comm_type=["p2p"],
         calculate_per_token_loss=True,
         variable_seq_lengths=True,
+        bf16=True,
+        fp16=False,
         attention_softmax_in_fp32=False,
         gradient_accumulation_fusion=False,
         fp32_residual_connection=False,

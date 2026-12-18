@@ -22,7 +22,7 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.witness.module import install_witness
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.megatron_bridge_utils import load_auto_bridge
+from miles.utils.megatron_bridge_utils import apply_training_precision, load_auto_bridge
 from miles.utils.replay_base import routing_replay_manager
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     core_transformer_config_from_args, so command-line args never reach the
     provider. We copy only some fields, not all of args: the provider already
     holds the right values from the HF checkpoint, while args only has default
-    values for model shape, dtype, and fields the provider set on purpose.
+    values for model shape and fields the provider set on purpose.
     Copying those would quietly break the model -- the bridge only logs a
     warning and keeps going, it does not fail. So we copy just the training,
     parallelism, memory, and numerics settings that really come from args. Put
@@ -68,6 +68,7 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     provider.mtp_detach_heads = args.backend.mtp_detach_heads
 
     # numerics (training infra, not model-defining)
+    apply_training_precision(provider, args)
     provider.attention_softmax_in_fp32 = args.backend.attention_softmax_in_fp32
     provider.gradient_accumulation_fusion = args.backend.gradient_accumulation_fusion
     provider.fp32_residual_connection = args.backend.fp32_residual_connection

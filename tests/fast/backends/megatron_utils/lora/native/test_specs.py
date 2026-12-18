@@ -9,7 +9,7 @@ import torch.nn as nn
 from tests.fast.backends.megatron_utils.lora.native.naming_stub import named
 
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
-from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS
+from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS, resolve_config_spec
 from miles.backends.megatron_utils.lora.native.registry import resolve_adapter_targets as _resolve_adapter_targets
 from miles.backends.megatron_utils.lora.native.registry import validate_native_lora_args
 from miles.backends.megatron_utils.lora.native.spec.attention import GQAAttentionSpec, MLAAttentionSpec
@@ -129,6 +129,10 @@ class TestResolveAdapterTargets:
     def test_unregistered_model_type_fails_closed(self):
         with pytest.raises(AssertionError, match="no spec registered"):
             resolve_adapter_targets({"model_type": "gpt_oss"}, ["q_proj"], hf_modules=[])
+
+    @pytest.mark.parametrize("text_type,vl_type", [("qwen3_5_text", "qwen3_5"), ("qwen3_5_moe_text", "qwen3_5_moe")])
+    def test_text_only_qwen3_5_resolves_like_its_vl_checkpoint(self, text_type, vl_type):
+        assert resolve_config_spec({"model_type": text_type})[1] is MODEL_SPECS[vl_type]
 
 
 class TestInklingSpec:
