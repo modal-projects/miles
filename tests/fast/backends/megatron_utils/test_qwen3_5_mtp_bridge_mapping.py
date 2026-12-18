@@ -42,6 +42,10 @@ def install_bridge_stubs():
         return decorator
 
     class Qwen2MoEBridge:
+        def __init__(self, hf_config):
+            self.hf_config = hf_config
+            self._adjust_mapping_for_shared_weights()
+
         _MLP_MAPPING = {
             "shared_experts.linear_fc1.weight": [
                 "model.layers.{layer_number}.mlp.shared_expert.gate_proj.weight",
@@ -224,6 +228,40 @@ def test_raw_qwen3_5_mtp_export_keeps_eh_proj_column_order():
     )
 
     assert converted == [("mtp.fc.weight", weight)]
+
+
+@pytest.mark.parametrize(
+    "hf_config, prefix",
+    [
+        (
+            types.SimpleNamespace(
+                model_type="qwen3_5",
+                tie_word_embeddings=True,
+                text_config=types.SimpleNamespace(model_type="qwen3_5_text"),
+            ),
+            "model.language_model.",
+        ),
+        (types.SimpleNamespace(model_type="qwen3_5_text", tie_word_embeddings=True), "model."),
+    ],
+    ids=["multimodal", "text_only"],
+)
+def test_bridge_loads_weights_from_the_checkpoints_own_layout(hf_config, prefix):
+    module = load_bridge_module()
+    bridge = module.Qwen3_5Bridge(hf_config)
+
+    assert bridge._get_hf_shared_weight_keys() == [f"{prefix}embed_tokens.weight"]
+    assert bridge._DIRECT_MAPPING["output_layer.weight"] == f"{prefix}embed_tokens.weight"
+    assert bridge._ATTENTION_MAPPING["self_attention.linear_attn.in_proj_qkv.weight"] == [
+        f"{prefix}layers.{{layer_number}}.linear_attn.in_proj_qkv.weight"
+    ]
+    assert bridge._weight_name_mapping_mlp("decoder.layers.3.mlp.linear_fc2.weight") == [
+        f"{prefix}layers.3.mlp.down_proj.weight"
+    ]
+    assert bridge._convert_mtp_param("mtp.layers.0.transformer_layer.mlp.linear_fc2.weight") == [
+        "mtp.layers.0.mlp.down_proj.weight"
+    ]
+    # a text-only bridge must not rename the class mappings every other Qwen3.5 bridge shares
+    assert module.Qwen3_5Bridge._DIRECT_MAPPING["decoder.final_layernorm.weight"] == "model.language_model.norm.weight"
 
 
 def test_the_stubs_do_not_outlive_the_test_that_installed_them():

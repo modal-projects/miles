@@ -218,6 +218,7 @@ def test_an_adapter_over_the_padded_vocab_loads_as_is():
     "model_name,head",
     [
         ("qwen3_5config", "lm_head."),
+        ("qwen3_5textconfig", "lm_head."),
         ("qwen3config", "lm_head."),
         ("kimi_k3config", "language_model.lm_head."),
         ("deepseekv41config", "head."),

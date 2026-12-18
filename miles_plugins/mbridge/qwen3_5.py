@@ -10,22 +10,30 @@ from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import (
     qkv_flat_to_group_major,
     qkv_group_major_to_flat,
 )
+from miles.backends.megatron_utils.megatron_to_hf.qwen3_5 import (
+    MULTIMODAL_TEXT_PREFIX,
+    TEXT_ONLY_MODEL_TYPES,
+    text_only_name,
+)
 from miles_plugins.mbridge.linear_attn import LinearAttentionBridgeMixin
 
 
-@register_model(["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_6_moe"])
+@register_model(["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_6_moe", *TEXT_ONLY_MODEL_TYPES])
 class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
     """
     Bridge for Qwen3.5 / Qwen3.6 models (both dense and MoE variants).
     These share the ``qwen3_5_moe`` HF config schema: VLM layout under
     ``model.language_model.layers``, separate ``in_proj_qkv`` + ``in_proj_z``
-    for linear attention, and nested ``text_config``.
+    for linear attention, and nested ``text_config``. Text-only checkpoints
+    (``qwen3_5_text``) have a flat config and keep the stack under ``model.``.
 
     Qwen3.6-35B-A3B's only structural difference is MTP-expert packing —
     fused 3-D ``gate_up_proj`` / ``down_proj`` tensors instead of the
     per-expert ``.weight`` files used by Qwen3.5 — which
     ``_mtp_experts_fused()`` autodetects from the safetensor index.
     """
+
+    _HF_TEXT_PREFIX = MULTIMODAL_TEXT_PREFIX
 
     # the head-sharded layer holds these group-major; HF keeps them flat
     _GDN_GROUP_MAJOR = (
@@ -151,6 +159,18 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
         "kv_channels": ("head_dim", None),
     }
 
+    def __init__(self, hf_config, *args, **kwargs):
+        if hf_config.model_type in TEXT_ONLY_MODEL_TYPES:
+            self._use_text_only_names()
+        super().__init__(hf_config, *args, **kwargs)
+
+    def _use_text_only_names(self) -> None:
+        self._HF_TEXT_PREFIX = text_only_name(MULTIMODAL_TEXT_PREFIX)
+        self._DIRECT_MAPPING = _text_only_names(self._DIRECT_MAPPING)
+        self._ATTENTION_MAPPING = _text_only_names(self._ATTENTION_MAPPING)
+        self._MLP_MAPPING = _text_only_names(self._MLP_MAPPING)
+        self._MLP_EXPERTS_MAPPING_UNFUSED = _text_only_names(self._MLP_EXPERTS_MAPPING_UNFUSED)
+
     def _get_text_config(self):
         """Get the text config, handling VLM nesting."""
         if hasattr(
@@ -245,7 +265,7 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
         )  # config-access-exempt: checkpoint IO implementations may omit the tensor index
         if not index:
             return True
-        fused = any("model.language_model.layers." in k and k.endswith("mlp.experts.gate_up_proj") for k in index)
+        fused = any(f"{self._HF_TEXT_PREFIX}layers." in k and k.endswith("mlp.experts.gate_up_proj") for k in index)
         self._experts_fused_cached = fused
         return fused
 
@@ -361,10 +381,10 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
             else:
                 raise NotImplementedError(f"Unsupported transformer component in MTP: {name}")
 
-            # MTP weights use model.language_model prefix in regular layers,
+            # MTP weights use the text-stack prefix in regular layers,
             # but mtp.layers.{idx} directly for MTP layers
             convert_names = [
-                cn.replace(f"model.language_model.layers.{mtp_layer_idx}", f"mtp.layers.{mtp_layer_idx}")
+                cn.replace(f"{self._HF_TEXT_PREFIX}layers.{mtp_layer_idx}", f"mtp.layers.{mtp_layer_idx}")
                 for cn in convert_names
             ]
             return convert_names
@@ -487,3 +507,10 @@ class Qwen3_5Bridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
                 base_kwargs["ffn_hidden_size"] = text_config.shared_expert_intermediate_size
 
         return self._build_base_config(**base_kwargs)
+
+
+def _text_only_names(mapping: dict[str, str | list[str]]) -> dict[str, str | list[str]]:
+    return {
+        key: text_only_name(value) if isinstance(value, str) else [text_only_name(v) for v in value]
+        for key, value in mapping.items()
+    }

@@ -1,9 +1,23 @@
 import re
 
 import torch
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
 from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import gdn_heads_of, qkv_group_major_to_flat
 from miles.utils.args.runtime import TrainerConfig
+
+# flat configs without the multimodal wrapper; their HF weights sit under model., not model.language_model.
+TEXT_ONLY_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
+TEXT_ONLY_CONVERTER_NAMES = frozenset(CONFIG_MAPPING_NAMES[model_type].lower() for model_type in TEXT_ONLY_MODEL_TYPES)
+MULTIMODAL_TEXT_PREFIX = "model.language_model."
+
+
+def text_only_name(name: str) -> str:
+    return name.replace(MULTIMODAL_TEXT_PREFIX, "model.", 1)
+
+
+def to_text_only_names(converted: list[tuple[str, torch.Tensor]]) -> list[tuple[str, torch.Tensor]]:
+    return [(text_only_name(name), tensor) for name, tensor in converted]
 
 
 def _convert_mtp_layer(

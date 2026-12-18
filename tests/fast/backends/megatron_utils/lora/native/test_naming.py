@@ -153,6 +153,6 @@ def test_qwen3_5_gdn_hosts_name_the_linear_attn_block(tmp_path):
     naming = ConverterNaming(args, "qwen3_5textconfig", tp_size=2, is_hf_name=_ANY)
 
     qkv = _weight(layer, "self_attention__linear_attn__in_proj_qkv__weight")
-    assert naming.block_prefix(layer, qkv, ["in_proj_qkv"]) == "model.language_model.layers.1.linear_attn."
+    assert naming.block_prefix(layer, qkv, ["in_proj_qkv"]) == "model.layers.1.linear_attn."
     out_proj = _weight(layer, "self_attention__linear_attn__out_proj__weight")
-    assert naming.block_prefix(layer, out_proj, ["out_proj"]) == "model.language_model.layers.1.linear_attn."
+    assert naming.block_prefix(layer, out_proj, ["out_proj"]) == "model.layers.1.linear_attn."
