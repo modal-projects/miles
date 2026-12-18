@@ -47,11 +47,7 @@ def patch_megatron_model(model):
 
 
 def apply_training_precision(provider, args) -> None:
-    """Train in the precision args set, not the checkpoint's saved dtype.
-
-    Bridge takes bf16/fp16 from the HF ``torch_dtype``, so an fp32 checkpoint would build an fp32
-    model without the Float16Module that miles' forward relies on.
-    """
+    """Bridge takes the dtype from the checkpoint's torch_dtype; an fp32 save would skip the Float16Module miles needs."""
     provider.bf16 = args.backend.bf16
     provider.fp16 = args.backend.fp16
     provider.params_dtype = torch.bfloat16 if args.backend.bf16 else torch.float16 if args.backend.fp16 else torch.float32

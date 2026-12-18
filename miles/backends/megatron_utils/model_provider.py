@@ -35,7 +35,7 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     core_transformer_config_from_args, so command-line args never reach the
     provider. We copy only some fields, not all of args: the provider already
     holds the right values from the HF checkpoint, while args only has default
-    values for model shape, dtype, and fields the provider set on purpose.
+    values for model shape and fields the provider set on purpose.
     Copying those would quietly break the model -- the bridge only logs a
     warning and keeps going, it does not fail. So we copy just the training,
     parallelism, memory, and numerics settings that really come from args. Put
