@@ -104,22 +104,23 @@ def write_parametrization(directory: Path, parametrization: AdapterParametrizati
 
 
 def read_parametrization(directory: Path) -> AdapterParametrization:
-    fields = json.loads((directory / PARAMETRIZATION_FILENAME).read_text())
+    return read_parametrization_file(directory / PARAMETRIZATION_FILENAME)
+
+
+def read_parametrization_file(path: Path) -> AdapterParametrization:
+    fields = json.loads(path.read_text())
     version = fields.pop("format_version")
     if version != PARAMETRIZATION_FORMAT_VERSION:
         raise AdapterSourceError(
-            f"{directory / PARAMETRIZATION_FILENAME} has format version {version}; this miles reads version "
+            f"{path} has format version {version}; this miles reads version "
             f"{PARAMETRIZATION_FORMAT_VERSION}: load it with the miles version that wrote it"
         )
     # a newer miles adds a field with a default without bumping the version
     unknown = sorted(fields.keys() - {field.name for field in dataclass_fields(AdapterParametrization)})
     if unknown:
-        raise AdapterSourceError(
-            f"{directory / PARAMETRIZATION_FILENAME} has unknown fields {unknown}: "
-            "load it with the miles version that wrote it"
-        )
+        raise AdapterSourceError(f"{path} has unknown fields {unknown}: load it with the miles version that wrote it")
     required = [field.name for field in dataclass_fields(AdapterParametrization) if field.default is MISSING]
-    require_fields(fields, required, directory / PARAMETRIZATION_FILENAME)
+    require_fields(fields, required, path)
     fields["target_modules"] = tuple(fields["target_modules"])
-    fields["shared_lora_a_groups"] = tuple(tuple(group) for group in fields["shared_lora_a_groups"])
+    fields["shared_lora_a_groups"] = tuple(tuple(group) for group in fields.get("shared_lora_a_groups", ()))
     return AdapterParametrization(**fields)

@@ -11,6 +11,7 @@ from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     AdapterState,
+    ExportStateReader,
     LocalShardSpec,
     _load_adapter_state,
     _save_adapter_state,
@@ -121,3 +122,31 @@ def test_a_load_into_the_same_block_twice_is_refused(tmp_path):
     # the first block would stay unfilled
     with pytest.raises(RuntimeError, match="several blocks"):
         _load_adapter_state(tmp_path, template)
+
+
+def test_export_state_reader_retries_cleanly_after_read_failure(tmp_path, monkeypatch):
+    spec = LocalShardSpec("m.lora_A", (2, 2), (0, 0), (2, 2))
+    saved = torch.full((2, 2), 7.0, dtype=torch.float32)
+    _save_adapter_state(tmp_path, AdapterState([spec], [saved], [], [], step=1, has_optimizer_state=False))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    reader = ExportStateReader(tmp_path, scratch)
+    real_read_data = reader.reader.read_data
+    attempts = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient read error")
+        return real_read_data(*args, **kwargs)
+
+    monkeypatch.setattr(reader.reader, "read_data", fail_once)
+    with pytest.raises(OSError, match="transient read error"):
+        reader.read("m.lora_A", 0)
+    assert not reader.files["m.lora_A"].exists()
+    loaded = reader.read("m.lora_A", 0)
+    assert torch.equal(loaded, torch.full((2, 2), 7.0, dtype=torch.bfloat16))
+    # Subsequent read reuses the loaded scratch file without calling read_data again.
+    assert torch.equal(reader.read("m.lora_A", 0), loaded)
+    assert attempts == 2

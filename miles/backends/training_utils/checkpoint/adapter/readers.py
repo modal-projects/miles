@@ -2,8 +2,13 @@
 
 import enum
 import json
+import re
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -14,26 +19,31 @@ from safetensors.torch import load_file
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     ADAPTER_STATE_DIRNAME,
     AdapterState,
+    ExportStateReader,
     _load_adapter_state,
     read_adapter_state_keys,
     read_adapter_state_weights,
 )
 from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
     HfKey,
+    fuse_lora_b,
     is_hf_only_name,
     is_tinker_only_name,
     map_named_tensors_to_hf_keys,
     map_sampler_keys_to_hf_keys,
     map_tinker_keys_to_hf_keys,
     rename_sampler_experts_to_hf,
+    shared_export_modules,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
     AdapterParametrization,
+    base_model_fingerprint,
     read_parametrization,
+    read_parametrization_file,
 )
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError, require_fields
-from miles.utils.lora.hf_lora_targets import HfLoraTargets
+from miles.utils.lora.hf_lora_targets import HfLoraTargets, get_export_lora_targets
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
 # PEFT features that change what a tensor means; an adapter using them cannot be read as plain LoRA
@@ -259,3 +269,159 @@ class ExternalWeightsReader(PeftAdapterReader):
 
     def _map_name(self, name: str) -> HfKey:
         return map_tinker_keys_to_hf_keys(name, self.targets)
+
+
+@dataclass(frozen=True)
+class ExportFactor:
+    """A 2D factor, or an expert stack accessed one 2D slice at a time."""
+
+    shape: tuple[int, ...]
+    read: Callable[[int], torch.Tensor]
+
+
+def _read_slice(view, stacked, expert):
+    return view[expert] if stacked else view[:]
+
+
+def _read_fused(module, parts, targets, expert):
+    return fuse_lora_b(module, [part.read(expert) for part in parts], targets)
+
+
+def _export_layout(run, targets):
+    remaining = set(run.target_modules)
+    for group in run.shared_lora_a_groups:
+        for module, members in shared_export_modules(group, targets):
+            yield module, group[0], members
+        remaining.difference_update(group)
+    for module in sorted(remaining):
+        yield module, module, (module,)
+
+
+def _state_export_factors(state, run, layout, targets):
+    if state.shapes.keys() != run.adapter_state_keys():
+        raise AdapterSourceError("DCP factor names disagree with adapter parametrization")
+    raw = {key: ExportFactor(shape, partial(state.read, key)) for key, shape in state.shapes.items()}
+    factors = {}
+    for module, owner, members in layout:
+        factors[f"{module}.lora_A"] = raw[f"{owner}.lora_A"]
+        parts = [raw[f"{m}.lora_B"] for m in members]
+        shape = list(parts[0].shape)
+        shape[-2] = sum(p.shape[-2] for p in parts)
+        factors[f"{module}.lora_B"] = (
+            parts[0] if len(parts) == 1 else ExportFactor(tuple(shape), partial(_read_fused, module, parts, targets))
+        )
+    return factors
+
+
+def _check_shared_copies(factors, layout):
+    owners = {}
+    for module, owner, _ in layout:
+        factor = factors[f"{module}.lora_A"]
+        if owner in owners:
+            first = owners[owner]
+            slices = factor.shape[0] if len(factor.shape) == 3 else 1
+            if first.shape != factor.shape or any(
+                not torch.equal(first.read(i), factor.read(i)) for i in range(slices)
+            ):
+                raise AdapterSourceError(f"{module}.lora_A differs inside a shared-A group")
+        else:
+            owners[owner] = factor
+
+
+def _safetensor_factors(handle, targets, *, compact):
+    factors = {}
+    for name in handle.keys():
+        mapped = map_sampler_keys_to_hf_keys(name, targets)
+        key = mapped.key
+        if mapped.expert_index is not None:
+            if compact:
+                raise AdapterSourceError(f"{name}: expected compact sampler tensor")
+            key = name.removeprefix("base_model.model.").removesuffix(".weight")
+        view = handle.get_slice(name)
+        shape = tuple(view.get_shape())
+        if not compact and len(shape) == 3:
+            raise AdapterSourceError("compact sampler input requires --adapter-parametrization")
+        if key in factors or view.get_dtype() not in ("BF16", "F16", "F32"):
+            raise AdapterSourceError(f"{key}: duplicate factor or unsupported dtype")
+        factors[key] = ExportFactor(shape, partial(_read_slice, view, len(shape) == 3))
+    return factors
+
+
+def _peft_parametrization(config, modules):
+    declared = config["target_modules"]
+    if isinstance(declared, str):
+        matched = declared == "all-linear" or all(re.fullmatch(declared, m) for m in modules)
+    else:
+        targets_by_suffix = set(declared)
+        used = set()
+        for module in modules:
+            parts = module.split(".")
+            matching = targets_by_suffix.intersection(".".join(parts[i:]) for i in range(len(parts)))
+            if not matching:
+                raise AdapterSourceError(f"{module}: not in the recorded PEFT target modules")
+            used.update(matching)
+        matched = used == targets_by_suffix
+    if not matched:
+        raise AdapterSourceError("PEFT factor names disagree with recorded target modules")
+    return AdapterParametrization(
+        config.get("base_model_name_or_path") or "",
+        config["r"],
+        config["lora_alpha"],
+        "lora",
+        modules,
+        False,
+    )
+
+
+@contextmanager
+def open_export_factors(
+    path: Path,
+    hf_config: dict,
+    *,
+    scratch_parent: Path,
+    parametrization_file: Path | None = None,
+    allow_peft: bool = False,
+):
+    """Open HF-named factor slices from a training checkpoint, compact sampler, or numbered PEFT export."""
+    sidecar = path / PARAMETRIZATION_FILENAME
+    if parametrization_file and sidecar.exists():
+        raise AdapterSourceError("supply external parametrization only for a sampler without a sidecar")
+    metadata = parametrization_file or sidecar
+    run = read_parametrization_file(metadata) if metadata.is_file() else None
+    if parametrization_file and not run:
+        raise FileNotFoundError(parametrization_file)
+    config_path = path / "adapter_config.json"
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    if run is None and not allow_peft:
+        raise AdapterSourceError("compact sampler input requires --adapter-parametrization")
+    if config_path.is_file() or not (path / ADAPTER_STATE_DIRNAME).is_dir():
+        require_fields(config, ("r", "lora_alpha", "target_modules"), config_path)
+        if config.get("peft_type", "LORA") != "LORA" or config.get("bias", "none") != "none":
+            raise AdapterSourceError(f"{path}: only plain LoRA is supported")
+        _assert_plain_lora_peft_config(config, path)
+        if run and (run.lora_rank, run.lora_alpha) != (config["r"], config["lora_alpha"]):
+            raise AdapterSourceError("adapter config and parametrization disagree on rank or alpha")
+    if run and run.base_model_fingerprint and run.base_model_fingerprint != base_model_fingerprint(hf_config):
+        raise AdapterSourceError("adapter base architecture fingerprint differs")
+    targets = get_export_lora_targets(hf_config, run.target_modules if run else ())
+    layout = list(_export_layout(run, targets)) if run else []
+    with ExitStack() as stack:
+        if (path / ADAPTER_STATE_DIRNAME).is_dir():
+            if run is None or parametrization_file:
+                raise AdapterSourceError("training input requires its own adapter parametrization")
+            scratch_parent.mkdir(parents=True, exist_ok=True)
+            scratch = stack.enter_context(TemporaryDirectory(dir=scratch_parent))
+            state = ExportStateReader(path, Path(scratch))
+            factors = _state_export_factors(state, run, layout, targets)
+        else:
+            handle = stack.enter_context(safe_open(path / "adapter_model.safetensors", framework="pt"))
+            factors = _safetensor_factors(handle, targets, compact=run is not None)
+            modules = tuple(sorted({k.rsplit(".", 1)[0] for k in factors}))
+            if run:
+                expected = {f"{m}.lora_{side}" for m, _, _ in layout for side in "AB"}
+                if factors.keys() != expected or set(config["target_modules"]) != set(modules):
+                    raise AdapterSourceError("sampler factors disagree with recorded target modules")
+                _check_shared_copies(factors, layout)
+            else:
+                run = _peft_parametrization(config, modules)
+        yield run, targets, factors, config
