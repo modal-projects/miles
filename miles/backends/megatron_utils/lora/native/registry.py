@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from miles.backends.megatron_utils.lora.native.naming import DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
     DeepSeekV41AttentionSpec,
+    ErgoAttentionSpec,
     Glm5NextAttentionSpec,
     GQAAttentionSpec,
     HybridGQAGDNAttentionSpec,
@@ -26,12 +27,14 @@ from miles.backends.megatron_utils.lora.native.spec.layout import AttentionSpecB
 from miles.backends.megatron_utils.lora.native.spec.lm_head import Inkling2LMHeadSpec, InklingLMHeadSpec, LMHeadSpec
 from miles.backends.megatron_utils.lora.native.spec.mlp import (
     DeepSeekV4SharedExpertSpec,
+    ErgoSharedExpertSpec,
     FusedGateUpMLPSpec,
     SplitGateUpMLPSpec,
     UngatedMLPSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.moe import (
     DeepSeekV4ExpertsSpec,
+    ErgoExpertsSpec,
     GroupedExpertsSpec,
     HFGroupedExpertsSpec,
     NemotronExpertsSpec,
@@ -129,6 +132,25 @@ def _kimi_k3_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _ergo_arch_spec() -> LoRAArchSpec:
+    attention = ErgoAttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=ErgoSharedExpertSpec(),
+        experts=ErgoExpertsSpec(),
+        # SGLang serves the adapters under its modules, which carry a `model.` prefix the export's names lack
+        declared_naming=DeclaredNaming(
+            "model.layers.",
+            {
+                "self_attention.": "attention.",
+                "mlp.shared_experts.": "feed_forward.",
+                "mlp.experts.": "feed_forward.experts.",
+            },
+        ),
+    )
+
+
 def _glm5_next_arch_spec() -> LoRAArchSpec:
     attention = Glm5NextAttentionSpec()
     return LoRAArchSpec(
@@ -213,6 +235,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k25": mla_moe,
         "joyai_llm_flash": mla_moe,
         "kimi_k3": _kimi_k3_arch_spec(),
+        "ergo": _ergo_arch_spec(),
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,
@@ -292,6 +315,8 @@ def resolve_adapter_targets(
     )
     if spec.mlp.gated_linear_unit:
         _assert_shared_expert_up_proj_has_gate_proj(selected or hf_targets)
+    if isinstance(spec.experts, ErgoExpertsSpec):
+        _assert_ergo_expert_targets(spec, selected or hf_targets, experts_shared_outer_loras)
     served = (
         hf_targets
         if spec.linear_attention is None
@@ -341,6 +366,21 @@ def validate_native_lora_args(args, hf_modules: list[str]) -> None:
             "a tied lm_head adapter cannot be merged into HF weights (it would change the input embedding); "
             "drop --save-hf / eval snapshots or the unembed target"
         )
+
+
+def _assert_ergo_expert_targets(spec: LoRAArchSpec, selected: list[str], experts_shared_outer_loras: bool) -> None:
+    """Ergo's routed experts train per-expert A and B, which SGLang serves only with both projections adapted."""
+    leaves = {target.rpartition(".")[2] for target in selected if spec.adapts_experts(target)}
+    if not leaves:
+        return
+    assert (
+        not experts_shared_outer_loras
+    ), f"native {spec.name} LoRA trains per-expert expert adapters; drop --experts-shared-outer-loras"
+    expected = set(spec.experts.supported_targets)
+    assert leaves == expected, (
+        f"native {spec.name} LoRA needs the routed experts' projections selected together "
+        f"(got {sorted(leaves)}, expected {sorted(expected)})"
+    )
 
 
 def _selects_experts(spec: LoRAArchSpec, hf_modules: list[str], hf_targets: list[str]) -> bool:

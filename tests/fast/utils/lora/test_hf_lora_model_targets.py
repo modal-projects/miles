@@ -123,6 +123,7 @@ def test_native_model_coverage():
         "beam",
         "deepseek_v32",
         "deepseek_v41",
+        "ergo",
         "kimi_k2",
         "kimi_k25",
         "kimi_k3",
