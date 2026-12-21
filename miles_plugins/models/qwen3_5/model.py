@@ -136,29 +136,36 @@ def qwen3_5_mm_model_provider(
     conversion and weight sync are the text model's; the tower is loaded from the HF checkpoint by
     ``mm_towers`` and never trained; every weight sync re-sends it from the checkpoint.
     """
+    return build_mm_model(get_qwen3_5_spec, pre_process, post_process, vp_stage, args=args)
+
+
+def build_mm_model(
+    get_spec, pre_process: bool, post_process: bool, vp_stage: int | None, *, args: "TrainerConfig"
+) -> GPTModel:
+    """A text model built from ``get_spec`` with mRoPE positions and the frozen Qwen3.5 vision tower."""
     from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_setup, wire_mm_towers
 
     if not args.multimodal_token_space_processing:
         raise ValueError(
-            "the Qwen3.5 multimodal model takes its mRoPE positions from SGLang's token-space processor; "
+            "this multimodal model takes its mRoPE positions from SGLang's token-space processor; "
             "set --multimodal-token-space-processing"
         )
     if args.qkv_format != "thd" or args.allgather_cp:
         raise ValueError(
-            "the Qwen3.5 multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
+            "this multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
         )
     if args.megatron_to_hf_mode != "raw":
         raise ValueError(
-            "the Qwen3.5 multimodal model takes its media row placement and mRoPE positions from the trainer, "
+            "this multimodal model takes its media row placement and mRoPE positions from the trainer, "
             "which builds them under --megatron-to-hf-mode raw only"
         )
     backend = args.backend
     if backend.mtp_num_layers:
-        raise ValueError("the Qwen3.5 multimodal model is built without MTP layers")
+        raise ValueError("this multimodal model is built without MTP layers")
     if backend.overlap_moe_expert_parallel_comm:
-        raise ValueError("the Qwen3.5 multimodal model merges media in forward, which the 1F1B schedule plan skips")
+        raise ValueError("this multimodal model merges media in forward, which the 1F1B schedule plan skips")
     if backend.fp8_param_gather:
-        raise ValueError("the Qwen3.5 multimodal model does not support --fp8-param-gather")
+        raise ValueError("this multimodal model does not support --fp8-param-gather")
 
     config = core_transformer_config_from_args(backend)
     rope_parameters = load_hf_config(args.hf_checkpoint).text_config.rope_parameters
@@ -167,7 +174,7 @@ def qwen3_5_mm_model_provider(
     check_multimodal_setup(config, args.sglang)
     model = GPTModel(
         config=config,
-        transformer_layer_spec=get_qwen3_5_spec(args, config, vp_stage),
+        transformer_layer_spec=get_spec(args, config, vp_stage),
         vocab_size=backend.padded_vocab_size,
         max_sequence_length=backend.max_position_embeddings,
         pre_process=pre_process,

@@ -149,7 +149,11 @@ def _gather_pp_full_adapter(
     return sorted(merged.items())
 
 
-_FROZEN_TOWER_PROVIDERS = ("inkling_mm_model_provider", "qwen3_5_mm_model_provider")
+_FROZEN_TOWER_PROVIDERS = (
+    "inkling_mm_model_provider",
+    "qwen3_5_mm_model_provider",
+    "qwen3_8_next_mm_model_provider",
+)
 
 
 def _iter_mm_tower_units(args, *, materialize):
