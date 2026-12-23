@@ -1,25 +1,58 @@
+import threading
+import traceback
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
+
+import torch.distributed as dist
 
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.lora import checkpoint as lora_checkpoint
 from miles.backends.megatron_utils.lora import model as lora_model
 from miles.backends.megatron_utils.lora.optimizer import SlotOptimizer
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
+    CapturedAdapterDir,
+    capture_adapter_dir,
+    persist_adapter_dir,
     save_adapter_dir,
     save_external_export,
     save_sampler_export,
+)
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+    agree_on_failure_context,
+    agree_on_snapshot_id,
 )
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir
 from miles.backends.training_utils.data.rollout import get_rollout_data
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.tracking_utils.structured_log import with_logs
+from miles.utils.workers.rpc.common.metadata import rpc
+
+
+def _clear_exception_frames(exc: BaseException) -> None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if current.__traceback__ is not None:
+            traceback.clear_frames(current.__traceback__)
+        current = current.__cause__ or current.__context__
 
 
 class MultiLoRATrainRayActor(MegatronTrainRayActor):
     def _init_training_state(self) -> None:
         self.slot_optimizers: dict[int, SlotOptimizer] = {}
+        self._checkpoint_lock = threading.Lock()
+        self._pending_checkpoints: dict[str, CapturedAdapterDir] = {}
+        self._checkpoint_gloo_group = (
+            dist.new_group(
+                backend="gloo",
+                timeout=timedelta(minutes=self.args.backend.distributed_timeout_minutes),
+            )
+            if dist.is_initialized()
+            else None
+        )
         self._init_weight_updater_and_publisher(update_weights=False, publish_snapshots=True)
 
     @with_logs
@@ -114,6 +147,65 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             self.adapter_slots.parametrization(**parametrization_fields),
             tenant_digest=tenant_digest,
         )
+
+    @with_logs
+    def capture_slot_checkpoint(
+        self,
+        slot: int,
+        snapshot_id: str,
+        parametrization_fields: dict,
+        include_optimizer: bool = True,
+    ) -> dict:
+        """Capture the slot into detached host memory for background persistence."""
+        self._heartbeat.bump()
+        with agree_on_failure_context():
+            with self._checkpoint_lock:
+                if snapshot_id in self._pending_checkpoints:
+                    raise ValueError(f"checkpoint snapshot already exists: {snapshot_id}")
+            parametrization = self.adapter_slots.parametrization(**parametrization_fields)
+        captured = capture_adapter_dir(
+            self._checkpoint_members(),
+            slot,
+            parametrization,
+            include_optimizer=include_optimizer,
+        )
+        with self._checkpoint_lock:
+            self._pending_checkpoints[snapshot_id] = captured
+        return {"snapshot_id": snapshot_id, "bytes": captured.total_bytes}
+
+    @rpc(concurrency_group="checkpoint_io")
+    @with_logs
+    def persist_slot_checkpoint(self, snapshot_id: str, directory: str) -> str:
+        """Persist a captured host snapshot to ``directory`` on the checkpoint_io lane."""
+        group = self._checkpoint_gloo_group
+        if dist.is_initialized():
+            assert group is not None, "checkpoint Gloo group was not initialized"
+        captured: CapturedAdapterDir | None = None
+        try:
+            agree_on_snapshot_id(snapshot_id, group=group)
+            with self._checkpoint_lock:
+                captured = self._pending_checkpoints.pop(snapshot_id, None)
+            with agree_on_failure_context(group=group):
+                if captured is None:
+                    raise KeyError(f"unknown checkpoint snapshot: {snapshot_id}")
+            written = persist_adapter_dir(captured, Path(directory), group=group)
+            return str(written)
+        except BaseException as exc:
+            _clear_exception_frames(exc)
+            raise
+        finally:
+            if captured is not None:
+                captured.state_dict.clear()
+                captured = None
+
+    @rpc(concurrency_group="checkpoint_io")
+    @with_logs
+    def drop_slot_checkpoint(self, snapshot_id: str) -> None:
+        """Drop a captured host snapshot that will not be persisted."""
+        with self._checkpoint_lock:
+            captured = self._pending_checkpoints.pop(snapshot_id, None)
+        if captured is not None:
+            captured.state_dict.clear()
 
     def _checkpoint_members(self) -> "lora_checkpoint.LayerWiseSlotMembers":
         return lora_checkpoint.LayerWiseSlotMembers(self.adapter_slots, self.slot_optimizers)

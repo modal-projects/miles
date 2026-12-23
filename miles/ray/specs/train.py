@@ -40,7 +40,14 @@ from miles.utils.workers.worker_spec import (
 TRAINER_CONTROLLER_ADDRS_FLAG = "--trainer-controller-addrs"
 POOL_CATEGORY_TRAINER_ENGINE = "trainer_engine"
 
-TRAINER_CONCURRENCY_GROUPS = {"heartbeat_status": 1, "default": 1, "fault_injector": 1, "kill_self": 1}
+TRAINER_CONCURRENCY_GROUPS = {
+    "heartbeat_status": 1,
+    "default": 1,
+    "fault_injector": 1,
+    "kill_self": 1,
+    "checkpoint_io": 1,
+    "sampler_io": 1,
+}
 
 TRAINER_CONTROLLER_WORKER_CLASS = "miles.ray.train.group.TrainerController"
 
@@ -169,7 +176,11 @@ class TrainerSpec(BaseServeSpec):
                 and is_multi_lora_enabled(config)
                 else _TRAINER_ACTOR_CLASSES[config.train_backend]
             ),
-            concurrency_groups=TRAINER_CONCURRENCY_GROUPS if config.use_fault_tolerance else None,
+            concurrency_groups=(
+                TRAINER_CONCURRENCY_GROUPS
+                if config.use_fault_tolerance or is_multi_lora_enabled(config)
+                else None
+            ),
         )
 
     # TODO: support different sizes after the args refactor

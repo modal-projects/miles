@@ -17,7 +17,8 @@ from miles.utils.ft_utils.health_checker import BaseHealthChecker
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.tracking_utils.structured_log import log_structured
-from miles.utils.workers.rpc.client.misc import ServerRestartedError
+from miles.utils.workers.rpc.client.misc import RpcWorkerCallError, ServerRestartedError
+from miles.utils.workers.rpc.common.protocol import exception_type_name
 from miles.utils.workers.worker_handle import BaseWorkerHandle, WorkerUnreachableError
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 from miles.utils.workers.worker_spec import MASTER_PORT_NAME, HostAndPort
@@ -231,12 +232,19 @@ class TrainerCell:
     # ------------------------ API :: directly forward calls to actors ------------------------
 
     async def execute(
-        self, fn_name: str, *, kill_on_failure: bool = True, timeout: float | None = None, **kwargs
+        self,
+        fn_name: str,
+        *,
+        kill_on_failure: bool = True,
+        agreed_error_types: tuple[type[BaseException], ...] = (),
+        timeout: float | None = None,
+        **kwargs,
     ) -> list:
         return await self._execute_raw(
             fn_name,
             compute_kwargs=lambda _: kwargs,
             kill_on_failure=kill_on_failure,
+            agreed_error_types=agreed_error_types,
             timeout=timeout,
         )
 
@@ -245,6 +253,7 @@ class TrainerCell:
         fn_name: str,
         compute_kwargs,
         kill_on_failure: bool = True,
+        agreed_error_types: tuple[type[BaseException], ...] = (),
         timeout: float | None = None,
     ) -> list:
         if self._disposed:
@@ -254,13 +263,23 @@ class TrainerCell:
             logger.info, tag="ft", op="execute", phase="start", cell=self.cell_id, fn=fn_name, n_actors=len(handles)
         )
         start = time.monotonic()
+        should_kill = kill_on_failure
         try:
-            result = await self._cancellabel_tasks.gather(
-                (
-                    getattr(handle, fn_name)(**compute_kwargs(i)) for i, handle in enumerate(handles)
-                ),  # config-access-exempt: attribute selected at runtime from fn_name
-                timeout=timeout,
-            )
+            awaitables = (
+                getattr(handle, fn_name)(**compute_kwargs(i)) for i, handle in enumerate(handles)
+            )  # config-access-exempt: attribute selected at runtime from fn_name
+            if agreed_error_types:
+                result, error, all_agreed = await self._cancellabel_tasks.gather_all_or_fail_fast(
+                    awaitables,
+                    timeout=timeout,
+                    is_agreed_error=lambda exc: _matches_error_types(exc, agreed_error_types),
+                )
+                if error is not None:
+                    if all_agreed:
+                        should_kill = False
+                    raise error
+            else:
+                result = await self._cancellabel_tasks.gather(awaitables, timeout=timeout)
             log_structured(
                 logger.info,
                 tag="ft",
@@ -278,7 +297,7 @@ class TrainerCell:
             raise
         except Exception:
             log_structured(
-                logger.error,
+                logger.error if should_kill else logger.warning,
                 tag="ft",
                 op="execute",
                 phase="fail",
@@ -287,7 +306,7 @@ class TrainerCell:
                 elapsed_s=round(time.monotonic() - start, 1),
                 exc_info=True,
             )
-            if kill_on_failure and not self._disposed:
+            if should_kill and not self._disposed:
                 await self.mark_errored_and_kill()
             raise
 
@@ -326,6 +345,17 @@ class TrainerCell:
             self._state, StateAllocatedBase
         ), f"Cell {self.cell_id} is not allocated (state={type(self._state).__name__})"
         return self._state.worker_handles
+
+
+def _matches_error_types(exc: BaseException, error_types: tuple[type[BaseException], ...]) -> bool:
+    if isinstance(exc, error_types):
+        return True
+    cause = getattr(exc, "cause", None)
+    if isinstance(cause, error_types):
+        return True
+    if isinstance(exc, RpcWorkerCallError) and exc.error_type is not None:
+        return exc.error_type in {exception_type_name(error_type) for error_type in error_types}
+    return False
 
 
 async def _kill_worker(handle: BaseWorkerHandle) -> None:
