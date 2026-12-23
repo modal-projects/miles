@@ -22,9 +22,12 @@ def _grouped_linear(inputs: torch.Tensor, weights: torch.Tensor, tokens_per_expe
     return torch.cat([F.linear(segment, weights[idx]) for idx, segment in enumerate(segments)], dim=0)
 
 
-def _mark_expert_param(parameter: nn.Parameter, is_ep: bool) -> nn.Parameter:
+def _mark_expert_param(parameter: nn.Parameter, is_ep: bool, *, replicated: bool = False) -> nn.Parameter:
     if is_ep:
         parameter.allreduce = False
+        if replicated:
+            # Megatron's grad norm skips params marked shared, so only EP rank 0 counts the replica.
+            parameter.shared = _ep_rank() != 0
     return parameter
 
 
@@ -71,6 +74,7 @@ class LoRAGroupedFC1(NativeLoRAAdapter):
                         grad_sum_group=ep_group,
                     ),
                     is_ep,
+                    replicated=self.shared_outer,
                 ),
             )
             self.register_parameter(
@@ -184,6 +188,7 @@ class LoRAGroupedFC2(NativeLoRAAdapter):
                     grad_sum_group=ep_group,
                 ),
                 is_ep,
+                replicated=self.shared_outer,
             ),
         )
 
