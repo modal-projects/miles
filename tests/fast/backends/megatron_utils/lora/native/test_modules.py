@@ -13,6 +13,7 @@ from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.lora import _require_grad_on_first_activation
 from miles.backends.megatron_utils.lora.native.modules.linear import (
     LoRALinear,
+    _initialize_lora_a,
     attach_adapter_forward,
     build_qkv_permutation,
     new_lora_parameter,
@@ -120,6 +121,32 @@ class TestLoRAInitMethod:
         torch.testing.assert_close(normal.std().item(), 0.2, atol=5e-3, rtol=0)
         with pytest.raises(KeyError):
             draw("orthogonal")
+
+    @pytest.mark.parametrize("init", ["xavier", "kaiming", "normal"])
+    def test_input_sharded_a_is_its_slice_of_the_unsharded_draw(self, init):
+        """A row-parallel A drawn per rank on a shared stream must equal the TP1 A cut into columns: drawing the local
+        shard alone repeated one block on every rank, at a sqrt(tp) larger kaiming/xavier scale."""
+        reference = torch.empty(0)
+        shape, tp_size = (2, 16, 256), 4
+
+        torch.manual_seed(0)
+        whole = new_lora_parameter(reference, shape, init=init)
+        shards = []
+        for tp_rank in range(tp_size):
+            torch.manual_seed(0)
+            shard = new_lora_parameter(
+                reference, (*shape[:-1], shape[-1] // tp_size), init=init, input_shard=(tp_rank, tp_size)
+            )
+            shards.append(shard)
+        torch.testing.assert_close(torch.cat(shards, dim=-1), whole, rtol=0, atol=0)
+
+        # a slot redraw reads the shard from the parameter's tag
+        with torch.no_grad():
+            torch.manual_seed(1)
+            _initialize_lora_a(whole, init)
+            torch.manual_seed(1)
+            _initialize_lora_a(shards[2], init)
+        torch.testing.assert_close(shards[2], whole.chunk(tp_size, dim=-1)[2], rtol=0, atol=0)
 
 
 class _TELayerNormLinear(nn.Module):
