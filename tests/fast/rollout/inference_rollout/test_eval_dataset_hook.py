@@ -52,3 +52,40 @@ class TestEvalDatasetHook:
         assert result[dataset.name]["rewards"] == [1.0, 1.0]
         assert [sample.index for sample in result[dataset.name]["samples"]] == [0, 1]
         assert next(iter(cache.values())).samples[0].generate_function_path is None
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_aborted_sample_preserves_none_reward_when_reward_key_is_set(
+        self, monkeypatch: pytest.MonkeyPatch, legacy: bool
+    ) -> None:
+        """An aborted eval sample has reward=None and must pass None through to eval metrics instead of crashing."""
+
+        async def generate(input: GenerateFnInput) -> GenerateFnOutput:
+            if input.sample.index == 0:
+                input.sample.response = "ok"
+                input.sample.status = Sample.Status.COMPLETED
+                input.sample.reward = {"score": 1.0}
+            else:
+                input.sample.status = Sample.Status.ABORTED
+                input.sample.reward = None
+            return GenerateFnOutput(samples=input.sample)
+
+        args = _make_generate_args()
+        vars(args).update(make_eval_args())
+        args.eval_reward_key = "score"
+        args.inference_runtime_mut_state = InferenceRuntimeMutState(engine_count=1, gpu_count=1)
+        [dataset] = args.eval_datasets
+        dataset.custom_generate_function_path = CustomFunctionConfig(path="test-aborted-eval-generator")
+        cache = make_eval_prompt_dataset_cache(args)
+        state = make_state(generate, args=args)
+        monkeypatch.setattr(sglang_rollout.SingletonMeta, "_instances", {})
+        monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *args, **kwargs: object())
+        monkeypatch.setattr(sglang_rollout, "load_processor", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sglang_rollout, "EVAL_PROMPT_DATASET", cache)
+
+        with function_registry.temporary("test-aborted-eval-generator", generate):
+            if legacy:
+                result = await sglang_rollout.eval_rollout_single_dataset(args, 0, dataset)
+            else:
+                result = await eval_rollout_single_dataset(state, dataset, cache)
+
+        assert result[dataset.name]["rewards"] == [1.0, None]
