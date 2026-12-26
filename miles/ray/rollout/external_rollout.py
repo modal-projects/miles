@@ -90,6 +90,28 @@ class ExternalRollout:
         logger.info(f"the external rollout serves version {version}: {metrics}")
         return metrics
 
+    async def publish_adapter(
+        self,
+        *,
+        path: str | None = None,
+        lora_name: str | None = None,
+        weight_version: str | None = None,
+        withdrawn: bool = False,
+    ) -> None:
+        """Returns once the external rollout service applies or withdraws the adapter change."""
+        assert self._start is not None, "serve() must be called before publish_adapter()"
+        body: dict[str, object] = {
+            "withdrawn": withdrawn,
+            **self._start,
+        }
+        if path is not None:
+            body["path"] = path
+        if lora_name is not None:
+            body["lora_name"] = lora_name
+        if weight_version is not None:
+            body["weight_version"] = weight_version
+        await self._call("/adapters", body)
+
     async def report_step(self, step: dict[str, float]) -> None:
         """Reports one closed training step for engine sizing; a failed report loses only that step."""
         try:
@@ -129,6 +151,7 @@ class ExternalRollout:
                     await self._call(self._status(self._served, self._publication), None)
             except Exception as error:
                 logger.warning(f"the external rollout did not answer the run's status poll: {error!r}")
+
     async def _call(self, path: str, body: dict | None) -> dict:
         # A reply slower than its web endpoint allows may come back as a redirect to where it will appear.
         async with httpx.AsyncClient(

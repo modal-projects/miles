@@ -374,7 +374,13 @@ class SGLangApiClient:
         )
 
     async def update_lora_adapter(
-        self, lora_name: str, lora_path: str, weight_version: str, pause_mode: str, pinned: bool = False
+        self,
+        lora_name: str,
+        lora_path: str,
+        weight_version: str,
+        pause_mode: str,
+        pinned: bool = False,
+        timeout: float | None = None,
     ):
         """Switch ``lora_name`` to the adapter at ``lora_path``, read while serving, with its weight version."""
         return await self._make_request(
@@ -386,7 +392,11 @@ class SGLangApiClient:
                 "pause_mode": pause_mode,
                 "pinned": pinned,
             },
+            timeout=timeout,
         )
+
+    async def unload_lora_adapter(self, lora_name: str, timeout: float | None = None):
+        return await self._make_request("unload_lora_adapter", {"lora_name": lora_name}, timeout=timeout)
 
     async def release_memory_occupation(self, tags: list[str] = None):
         """Release memory occupation. Available tags: weights, kv_cache."""

@@ -807,10 +807,10 @@ async def test_a_new_inflight_session_waits_for_its_own_save_not_for_saves_made_
     publish = service.backend.publish_adapter
     saved_meanwhile = []
 
-    async def publish_while_the_model_saves_again(lora_name, lora_path):
+    async def publish_while_the_model_saves_again(lora_name, lora_path, weight_version=None):
         if not saved_meanwhile:
             saved_meanwhile.append(await _inflight_save(service, model_id, 3))
-        return await publish(lora_name, lora_path)
+        return await publish(lora_name, lora_path, weight_version=weight_version)
 
     monkeypatch.setattr(service.backend, "publish_adapter", publish_while_the_model_saves_again)
     assert (await _inflight_sample(service, second, 0)).state == DONE
@@ -826,8 +826,10 @@ async def test_samples_queued_behind_a_failed_inflight_publication_share_its_err
     await asyncio.gather(*service._publish_tasks)
     gate = asyncio.Event()
 
-    async def hanging_engine(lora_name, lora_path):
-        service.backend.calls.append(("publish_adapter", {"lora_name": lora_name, "lora_path": lora_path}))
+    async def hanging_engine(lora_name, lora_path, weight_version=None):
+        service.backend.calls.append(
+            ("publish_adapter", {"lora_name": lora_name, "lora_path": lora_path, "weight_version": weight_version})
+        )
         await gate.wait()
         return {"error": "engine-1 timed out"}
 
@@ -850,9 +852,9 @@ async def test_samples_waiting_for_a_publication_ask_the_controller_for_no_engin
     gate = asyncio.Event()
     publish = service.backend.publish_adapter
 
-    async def slow_engine(lora_name, lora_path):
+    async def slow_engine(lora_name, lora_path, weight_version=None):
         await gate.wait()
-        return await publish(lora_name, lora_path)
+        return await publish(lora_name, lora_path, weight_version=weight_version)
 
     engine_keys = service.backend.engine_keys
     lookups = []
@@ -1953,3 +1955,81 @@ async def test_a_checkpoint_name_linked_outside_the_library_is_a_user_error_on_e
         with pytest.raises(UserInputError, match="this library did not write"):
             await call
     assert shared.is_dir(), "the foreign dir is never touched"
+
+
+async def test_inflight_publish_passes_weight_version_and_withdraws_on_session_finish(service):
+    session_id = service.create_session("tenant")
+    model_id = await created_model(service, session_id=session_id)
+    save = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "inflight", "ttl_seconds": None},
+    )
+    settled = await await_settled(service, "tenant", save)
+    assert settled.state == DONE, settled.error
+    # Wait for background publish task to complete
+    await asyncio.gather(*list(service._publish_tasks))
+    published = service.backend.named("publish_adapter")
+    assert len(published) == 1
+    assert published[0]["lora_name"] == f"{model_id}@@inflight"
+    assert published[0]["weight_version"] == "1"
+
+    await service.finish_session("tenant", session_id, "done", None)
+    assert service.backend.named("withdraw_adapter") == [{"lora_name": f"{model_id}@@inflight", "path": None}]
+
+
+async def test_sampler_root_separates_sampler_weights_from_checkpoint_root(tmp_path):
+    ckpt_root = tmp_path / "ckpts"
+    sampler_root = tmp_path / "samplers"
+    ckpt_root.mkdir()
+    sampler_root.mkdir()
+    svc = make_service(ckpt_root, sampler_root=str(sampler_root))
+    task = asyncio.create_task(svc.run())
+    try:
+        model_id = await created_model(svc)
+        save_ckpt = svc.submit(
+            "tenant",
+            "save_state",
+            {"model_id": model_id, "seq_id": 1, "name": "s1", "overwrite": False, "ttl_seconds": None},
+        )
+        assert (await await_settled(svc, "tenant", save_ckpt)).state == DONE
+        save_sampler = svc.submit(
+            "tenant",
+            "save_weights_for_sampler",
+            {"model_id": model_id, "seq_id": 2, "sampler_path": "v1", "kind": "snapshot", "ttl_seconds": None},
+        )
+        settled = await await_settled(svc, "tenant", save_sampler)
+        assert settled.state == DONE, settled.error
+        assert (ckpt_root / model_id / "weights" / "s1").is_symlink()
+        assert (sampler_root / model_id / "sampler_weights" / "v1").is_symlink()
+        assert not (ckpt_root / model_id / "sampler_weights").exists()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_snapshot_save_publishes_outside_trainer_lock_and_delete_withdraws_physical_path(service, monkeypatch):
+    model_id = await created_model(service)
+    lock_held_during_publish = []
+    orig_publish = service.backend.publish_snapshot
+
+    async def spy_publish(path):
+        lock_held_during_publish.append(service._trainer_lock.locked())
+        return await orig_publish(path)
+
+    monkeypatch.setattr(service.backend, "publish_snapshot", spy_publish)
+    save = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "sampler_path": "v1", "kind": "snapshot", "ttl_seconds": None},
+    )
+    settled = await await_settled(service, "tenant", save)
+    assert settled.state == DONE, settled.error
+    assert lock_held_during_publish == [False]
+    link = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "v1"))
+    physical = str(link.parent / os.readlink(link))
+    assert service.backend.named("publish_snapshot") == [{"path": physical}]
+
+    await service.delete_checkpoint("tenant", model_id, "sampler_weights/v1")
+    assert service.backend.named("withdraw_adapter") == [{"lora_name": None, "path": physical}]

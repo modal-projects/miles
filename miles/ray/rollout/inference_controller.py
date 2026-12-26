@@ -226,8 +226,21 @@ class InferenceController:
         return self.servers[model_name].engine_keys()
 
     @with_lock
-    async def upsert_lora_adapter(self, model_name: str, lora_name: str, lora_path: str) -> dict[str, str | None]:
-        return await self.servers[model_name].upsert_lora_adapter(lora_name, lora_path)
+    async def _snapshot_lora_targets(self, model_name: str):
+        srv = self.servers[model_name]
+        return srv, srv.snapshot_lora_cells()
+
+    @lock_exempt
+    async def update_lora_adapter(
+        self, model_name: str, lora_name: str, lora_path: str, weight_version: str
+    ) -> dict[str, str | None]:
+        srv, targets = await self._snapshot_lora_targets(model_name)
+        return await srv.update_lora_adapter(lora_name, lora_path, weight_version, targets=targets)
+
+    @lock_exempt
+    async def unload_lora_adapter(self, model_name: str, lora_name: str) -> dict[str, str | None]:
+        srv, targets = await self._snapshot_lora_targets(model_name)
+        return await srv.unload_lora_adapter(lora_name, targets=targets)
 
     # -------------------------- engine management -----------------------------
 

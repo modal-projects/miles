@@ -24,7 +24,7 @@ from tinker.proto.response_conv import deserialize_sample_response
 
 
 async def test_sampling_preserves_engine_client_error_details(monkeypatch):
-    async def rejected(*args):
+    async def rejected(*args, **kwargs):
         response = httpx.Response(
             400, text="prompt is too long", request=httpx.Request("POST", "http://router/generate")
         )
@@ -291,3 +291,118 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+def test_to_sequence_preserves_weight_versions():
+    response = {
+        "meta_info": {
+            "output_token_logprobs": [(-0.1, 11), (-0.2, 12)],
+            "finish_reason": {"type": "stop"},
+            "weight_version": "3",
+            "weight_versions": ["2", "3"],
+            "prefill_weight_versions": ["2"],
+        }
+    }
+    seq = _to_sequence(response)
+    assert seq["weight_version"] == "3"
+    assert seq["weight_versions"] == ["2", "3"]
+    assert seq["prefill_weight_versions"] == ["2"]
+
+
+async def test_sample_batches_unseeded_num_samples_and_sets_routing_key(monkeypatch):
+    calls = []
+
+    async def fake_post(url, body, **kwargs):
+        calls.append((url, body, kwargs))
+        n = body["sampling_params"].get("n", 1)
+        resp = {
+            "meta_info": {
+                "output_token_logprobs": [(-0.1, 7)],
+                "finish_reason": {"type": "stop"},
+            }
+        }
+        return [resp] * n if n > 1 else resp
+
+    monkeypatch.setattr("miles.tinker.runtime.post", fake_post)
+    backend = MilesBackend(None, "http://router", lora_layout=None, inference_controller=None, model_name=None)
+    payload = {
+        "prompt_tokens": [1, 2],
+        "sampling_params": tinker_types.SamplingParams(max_tokens=4).model_dump(),
+        "num_samples": 3,
+        "prompt_logprobs": False,
+        "topk_prompt_logprobs": 0,
+    }
+    res = await backend.sample(payload, lora_name="m@@inflight", kv_namespace="sess-1")
+    assert len(res["sequences"]) == 3
+    assert len(calls) == 1
+    url, body, kwargs = calls[0]
+    assert url == "http://router/generate"
+    assert body["sampling_params"]["n"] == 3
+    assert body["extra_key"] == "sess-1"
+    assert kwargs["headers"] == {"X-SMG-Routing-Key": "m@@inflight"}
+
+
+async def test_publish_and_withdraw_adapter_delegate_to_inference_controller():
+    recorded = []
+
+    class FakeController:
+        async def update_lora_adapter(self, model_name, lora_name, lora_path, weight_version):
+            recorded.append(("update", model_name, lora_name, lora_path, weight_version))
+            return {"engine-0@h": None}
+
+        async def unload_lora_adapter(self, model_name, lora_name):
+            recorded.append(("unload", model_name, lora_name))
+            return {"engine-0@h": None}
+
+    backend = MilesBackend(
+        None, "http://router", lora_layout=None, inference_controller=FakeController(), model_name="actor"
+    )
+    out = await backend.publish_adapter("m@@inflight", "/sampler/m/1", weight_version="7")
+    assert out == {"engine_keys": frozenset({"engine-0@h"})}
+    await backend.withdraw_adapter(lora_name="m@@inflight")
+    assert recorded == [
+        ("update", "actor", "m@@inflight", "/sampler/m/1", "7"),
+        ("unload", "actor", "m@@inflight"),
+    ]
+
+
+async def test_external_rollout_inflight_snapshot_and_withdraw_wire_calls(monkeypatch):
+    events = []
+
+    class FakeTrainer:
+        async def commit_export(self, path):
+            events.append(("commit", path))
+
+    class FakeExternal:
+        async def publish_adapter(self, *, path=None, lora_name=None, weight_version=None, withdrawn=False):
+            events.append(("publish_adapter", path, lora_name, weight_version, withdrawn))
+
+    backend = MilesBackend(
+        trainer=FakeTrainer(),
+        router_url="https://rollout",
+        lora_layout=None,
+        external_rollout=FakeExternal(),
+    )
+
+    assert await backend.engine_keys() == frozenset({"external"})
+    assert await backend.publish_adapter("m@@inflight", "/adapters/m/.1.abc", weight_version="1") == {
+        "engine_keys": frozenset({"external"})
+    }
+    assert await backend.publish_snapshot("/adapters/m/.snap.def") is None
+    await backend.withdraw_adapter(lora_name="m@@inflight")
+    await backend.withdraw_adapter(path="/adapters/m/.snap.def")
+    assert events == [
+        ("commit", "/adapters/m/.1.abc"),
+        ("publish_adapter", "/adapters/m/.1.abc", "m@@inflight", "1", False),
+        ("commit", "/adapters/m/.snap.def"),
+        ("publish_adapter", "/adapters/m/.snap.def", None, None, False),
+        ("publish_adapter", None, "m@@inflight", None, True),
+        ("commit", "/adapters/m/.snap.def"),
+        ("publish_adapter", "/adapters/m/.snap.def", None, None, True),
+    ]
+
+    monkeypatch.setenv("MILES_ROLLOUT_EXTERNAL_API_KEY", "secret-key")
+    assert backend._sample_headers("m@@inflight") == {
+        "Authorization": "Bearer secret-key",
+        "X-SMG-Routing-Key": "m@@inflight",
+    }

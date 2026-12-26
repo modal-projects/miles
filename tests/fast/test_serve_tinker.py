@@ -115,6 +115,51 @@ class TestServe:
         assert not tinker_startup.controller.initialized
         assert tinker_startup.trainer.request is None
 
+    async def test_external_rollout_starts_adapters_pool_with_empty_sglang_models(
+        self, tinker_startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        args = tinker_startup.args
+        args.starts_inference_engines = False
+        args.rollout_external_url = "https://control.example"
+        args.sglang.models = []
+
+        calls: list[tuple[str, object]] = []
+        captured: dict[str, object] = {}
+
+        class _FakeExternalRollout:
+            def __init__(self, url: str) -> None:
+                calls.append(("init", url))
+
+            async def inference_url(self) -> str:
+                calls.append(("info", None))
+                return "https://engines.example"
+
+            async def serve(self, version: int, publication: dict | None = None) -> dict:
+                calls.append(("serve", (version, publication)))
+                return {}
+
+        orig_service = serve_tinker.TinkerService
+
+        def spy_service(backend, config):
+            captured["backend"] = backend
+            captured["config"] = config
+            return orig_service(backend, config)
+
+        monkeypatch.setattr(serve_tinker, "ExternalRollout", _FakeExternalRollout)
+        monkeypatch.setattr(serve_tinker, "TinkerService", spy_service)
+
+        await with_disposer(serve_tinker.serve, args)
+
+        assert calls == [
+            ("init", "https://control.example"),
+            ("info", None),
+            ("serve", (-1, {"kind": "adapters"})),
+        ]
+        assert captured["config"].supports_inflight is True
+        assert captured["backend"].router_url == "https://engines.example"
+        assert captured["backend"].model_name is None
+        assert captured["backend"].external_rollout is not None
+
 
 class TestTrainerTokenBudget:
     @pytest.mark.parametrize(

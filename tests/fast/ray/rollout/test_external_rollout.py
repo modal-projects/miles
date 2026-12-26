@@ -154,6 +154,79 @@ def test_a_reply_slower_than_its_endpoint_allows_is_followed_through_its_redirec
     assert [(method, path) for method, path, _, _ in requests][2:] == [("POST", "/versions"), ("GET", "/result")]
 
 
+def test_publish_adapter_matches_unified_stitch_wire_contract(service):
+    replies, requests = service
+    replies.update(
+        {
+            "/start": [(200, {"start_id": "s1"})],
+            "/status": [(200, {"serving": {"-1": 1}})],
+            "/adapters": [(200, {}), (200, {}), (200, {}), (200, {})],
+        }
+    )
+
+    async def run():
+        rollout = ExternalRollout("https://control")
+        await rollout.serve(-1, publication={"kind": "adapters"})
+        # Inflight update
+        await rollout.publish_adapter(
+            path="/adapters/m1/sampler_weights/.1.abc",
+            lora_name="m1@@inflight",
+            weight_version="1",
+            withdrawn=False,
+        )
+        # Inflight withdraw
+        await rollout.publish_adapter(lora_name="m1@@inflight", withdrawn=True)
+        # Snapshot stage
+        await rollout.publish_adapter(path="/adapters/m1/sampler_weights/.snap.def", withdrawn=False)
+        # Snapshot withdraw
+        await rollout.publish_adapter(path="/adapters/m1/sampler_weights/.snap.def", withdrawn=True)
+
+    asyncio.run(run())
+    assert requests[0][:3] == ("POST", "/start", {"version": -1, "publication": {"kind": "adapters"}})
+    assert requests[2][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "withdrawn": False,
+            "start": -1,
+            "start_id": "s1",
+            "path": "/adapters/m1/sampler_weights/.1.abc",
+            "lora_name": "m1@@inflight",
+            "weight_version": "1",
+        },
+    )
+    assert requests[3][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "withdrawn": True,
+            "start": -1,
+            "start_id": "s1",
+            "lora_name": "m1@@inflight",
+        },
+    )
+    assert requests[4][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "withdrawn": False,
+            "start": -1,
+            "start_id": "s1",
+            "path": "/adapters/m1/sampler_weights/.snap.def",
+        },
+    )
+    assert requests[5][:3] == (
+        "POST",
+        "/adapters",
+        {
+            "withdrawn": True,
+            "start": -1,
+            "start_id": "s1",
+            "path": "/adapters/m1/sampler_weights/.snap.def",
+        },
+    )
+
+
 def test_a_training_step_goes_to_the_service(service):
     replies, requests = service
     replies["/steps"] = [(200, {})]

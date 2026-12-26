@@ -8,6 +8,7 @@ import os
 import secrets
 import time
 import uuid
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import NamedTuple
 
@@ -38,9 +39,9 @@ from miles.tinker.core.types import (
 from miles.tinker.core.utils import (
     build_parametrization_fields,
     inflight_lora_name,
+    locate_checkpoint,
     parse_tinker_path,
     read_checkpoint_metadata,
-    resolve_checkpoint_dir,
     resolve_sampler_checkpoint,
     resolve_sampler_export,
     tenant_digest,
@@ -341,9 +342,31 @@ class TinkerService:
         except (UserInputError, OwnershipError) as error:
             outcomes = [{"error": str(error), "error_category": "user"} for _ in barrier.entries]
         for (model_queue, pending), outcome in zip(barrier.entries, outcomes, strict=True):
-            await self._finish_request(model_queue, pending, outcome)
+            if isinstance(outcome, dict):
+                await self._finish_request(model_queue, pending, outcome)
+            else:
+                # the model's next request may run while this reply waits outside the trainer lock
+                model_queue.finish(pending)
+                self._reply_outside_the_lock(pending.command.request_id, outcome)
 
-    async def _dispatch_barrier_op(self, barrier: BarrierUnit) -> list[dict]:
+    def _reply_outside_the_lock(self, request_id: str, reply: Awaitable[dict]) -> None:
+        async def settle() -> None:
+            try:
+                outcome = await reply
+            except Exception as error:
+                logger.exception(f"background reply for request {request_id} failed")
+                outcome = {"error": str(error), "error_category": "server"}
+            if "error" in outcome:
+                self.futures.fail(request_id, outcome["error"], outcome.get("error_category", "server"))
+            else:
+                self.futures.resolve(request_id, outcome)
+
+        task = asyncio.create_task(settle())
+        self._publish_tasks.add(task)
+        task.add_done_callback(self._publish_tasks.discard)
+        task.add_done_callback(self._observe_background_task)
+
+    async def _dispatch_barrier_op(self, barrier: BarrierUnit) -> list[dict | Awaitable[dict]]:
         """Return one result or error per entry; only the caller settles futures and retires models."""
         if barrier.op == CommandOp.OPTIM_STEP:
             return await self._step_optimizers(barrier.entries)
@@ -393,7 +416,7 @@ class TinkerService:
         """Save parameters and optimizer state; call after optim_step to persist accumulated training work."""
         name = payload["name"] or f"checkpoint-{payload['seq_id']:06d}"
         validate_checkpoint_segment(name)
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "weights", name)
+        checkpoint_dir = locate_checkpoint(self.config, record.model_id, "weights", name)
         if not payload["overwrite"] and os.path.lexists(checkpoint_dir):
             raise UserInputError(f"checkpoint {name!r} already exists; pass overwrite=True to replace it")
         root = os.path.dirname(checkpoint_dir)
@@ -446,7 +469,7 @@ class TinkerService:
         source_id, kind, name = parse_tinker_path(payload["path"])
         if kind != "weights":
             raise UserInputError(f"cannot load {kind} into a training model; use a save_state checkpoint")
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, source_id, kind, name)
+        checkpoint_dir = locate_checkpoint(self.config, source_id, kind, name)
         source_tenant = payload.get("weights_access_token")
         if source_tenant is None:
             source_tenant = record.tenant
@@ -493,7 +516,7 @@ class TinkerService:
             record.next_sampler_version += 1
         else:
             validate_checkpoint_segment(version)
-        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", version)
+        path = locate_checkpoint(self.config, record.model_id, "sampler_weights", version)
         if os.path.lexists(path):
             raise UserInputError(f"sampler weights {version!r} already exist; save under a new name")
         root = os.path.dirname(path)
@@ -532,12 +555,21 @@ class TinkerService:
             result["sampling_session_id"] = self._new_sampling_session(
                 record.tenant, record.session_id, None, inflight=(record, inflight.latest_save)
             )
-        elif payload.get("sampler_path") is None:
+            return result
+        if payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
             result["sampling_session_id"] = self._new_sampling_session(
                 record.tenant, record.session_id, result["path"]
             )
-        return result
+        physical_path = str(written.path)
+
+        async def publish_and_reply() -> dict:
+            failure = await self.backend.publish_snapshot(physical_path)
+            if failure is not None:
+                return failure
+            return result
+
+        return publish_and_reply()
 
     async def _delete_published_inflight_exports(self, record: ModelRecord) -> None:
         """Requires the trainer lock. Exports older than the published save: no engine loads or reloads them."""
@@ -560,9 +592,7 @@ class TinkerService:
         """(root, name, physical dir) of an inflight export; None once the tenant deleted it, maybe reusing its name."""
         tinker_path, commit_id = record.inflight.exports_by_save[save]
         name = parse_tinker_path(tinker_path)[2]
-        root = os.path.dirname(
-            resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", name)
-        )
+        root = os.path.dirname(locate_checkpoint(self.config, record.model_id, "sampler_weights", name))
         files = await asyncio.to_thread(self.backend.resolve_checkpoint_files, root, name, record.tenant)
         if files is None or files["commit_id"] != commit_id:
             return None
@@ -596,7 +626,9 @@ class TinkerService:
                         # the tenant deleted it through delete_checkpoint; the next inflight save publishes
                         outcome = {"error": f"inflight save {tinker_path!r} was deleted"}
                     else:
-                        outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
+                        outcome = await self.backend.publish_adapter(
+                            inflight_lora_name(record.model_id), export[2], weight_version=str(save)
+                        )
                 inflight.publish_attempts += 1
                 inflight.publish_error = outcome.get("error")
                 if inflight.publish_error is not None:
@@ -649,7 +681,7 @@ class TinkerService:
             )
         name = payload["name"]
         validate_checkpoint_segment(name)
-        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "external_weights", name)
+        path = locate_checkpoint(self.config, record.model_id, "external_weights", name)
         if os.path.lexists(path):
             raise UserInputError(f"external weights {name!r} already exist; save under a new name")
         root = os.path.dirname(path)
@@ -684,7 +716,7 @@ class TinkerService:
         """(tinker path, its adapter root, name, its files) of a committed checkpoint ``tenant`` owns."""
         tinker_path = f"tinker://{model_id}/{checkpoint_id}"
         _, kind, name = parse_tinker_path(tinker_path)
-        root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name))
+        root = os.path.dirname(locate_checkpoint(self.config, model_id, kind, name))
         try:
             files = self.backend.resolve_checkpoint_files(root, name, tenant)
         except ValueError as error:
@@ -750,10 +782,12 @@ class TinkerService:
 
     async def delete_checkpoint(self, tenant: str, model_id: str, checkpoint_id: str) -> None:
         async with self._trainer_lock, self._expiry_lock:
-            tinker_path, root, name, _ = await asyncio.to_thread(
+            tinker_path, root, name, files = await asyncio.to_thread(
                 self._owned_checkpoint, tenant, model_id, checkpoint_id
             )
             await self._delete_checkpoint(tinker_path, root, name, tenant)
+        if checkpoint_id.startswith("sampler_weights/"):
+            await self._withdraw_adapter_best_effort(path=files["path"])
 
     async def _delete_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
         """Requires the trainer and expiry locks; ``tenant`` None skips the ownership check (expiry)."""
@@ -780,27 +814,32 @@ class TinkerService:
         # the trainer lock waits for a whole training call; take it only when there is something to delete
         if not self.expiry.expired(time.time()):
             return
+        withdrawn_paths: list[str] = []
         async with self._trainer_lock, self._expiry_lock:
             for tinker_path, entry in self.expiry.expired(time.time()):
                 model_id, kind, name = parse_tinker_path(tinker_path)
                 try:
-                    root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name))
+                    root = os.path.dirname(locate_checkpoint(self.config, model_id, kind, name))
                     files = await asyncio.to_thread(self.backend.resolve_checkpoint_files, root, name, None)
                     if files is None or files["commit_id"] != entry.commit_id:
                         # deleted by hand, or the expiry of a commit an overwrite replaced: nothing to remove
                         await asyncio.to_thread(self.expiry.drop, tinker_path)
                     else:
                         await self._delete_checkpoint(tinker_path, root, name, None)
+                        if kind == "sampler_weights":
+                            withdrawn_paths.append(files["path"])
                 except (OSError, ValueError, AssertionError):
                     # one undeletable checkpoint must not stop the sweep; its entry stays for the next one
                     logger.exception(f"could not delete expired checkpoint {tinker_path}; retrying next sweep")
+        for path in withdrawn_paths:
+            await self._withdraw_adapter_best_effort(path=path)
 
     def weights_info(self, tenant: str, tinker_path: str) -> dict:
         """What the SDK needs to rebuild a training client from a checkpoint."""
         model_id, kind, name = parse_tinker_path(tinker_path)
         if kind == "external_weights":
             raise UserInputError(f"{tinker_path} is a download; create a training client from a weights checkpoint")
-        checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name)
+        checkpoint_dir = locate_checkpoint(self.config, model_id, kind, name)
         if kind == "sampler_weights":
             committed = resolve_sampler_export(
                 checkpoint_dir, tenant, model_id, tinker_path, self.backend.resolve_adapter
@@ -970,12 +1009,13 @@ class TinkerService:
                 for session_id, session in self.sessions.items()
                 if now - session.last_heartbeat >= self.config.lease_timeout_s
             }
-            await self._end_sessions(expired_sessions, "lease expired", lease_expired=True)
+            retired = await self._end_sessions(expired_sessions, "lease expired", lease_expired=True)
             # a client silent for longer than a lease would have lost the session anyway
             retention_s = max(self.config.lease_timeout_s, _SDK_FINISH_RETRY_S)
             for session_id, ended in list(self._ended_sessions.items()):
                 if now - ended.ended_at >= retention_s:
                     del self._ended_sessions[session_id]
+        await self._withdraw_retired_inflight_models(retired)
 
     async def finish_session(self, tenant: str, session_id: str, reason: str, detail: str | None) -> bool:
         """SDK close(): reclaim the session now instead of at lease expiry. False if its lease already expired.
@@ -988,10 +1028,11 @@ class TinkerService:
                 return not ended.lease_expired
             self._session_for(tenant, session_id)
             logger.info(f"session {session_id} finished ({reason}): {detail}")
-            await self._end_sessions({session_id}, f"session finished ({reason})", lease_expired=False)
-            return True
+            retired = await self._end_sessions({session_id}, f"session finished ({reason})", lease_expired=False)
+        await self._withdraw_retired_inflight_models(retired)
+        return True
 
-    async def _end_sessions(self, session_ids: set[str], error: str, *, lease_expired: bool) -> None:
+    async def _end_sessions(self, session_ids: set[str], error: str, *, lease_expired: bool) -> list[ModelRecord]:
         """Drop sessions with their sampling sessions and models; requires the trainer lock."""
         now = time.monotonic()
         for session_id in session_ids:
@@ -1005,7 +1046,27 @@ class TinkerService:
                 logger.warning(f"{error} for session of sample {request_id}; cancelling")
                 self.futures.fail(request_id, error, "user")
                 task.cancel()
+        closed_models: list[ModelRecord] = []
         for model_id, record in list(self.models.items()):
             if record.session_id in session_ids:
                 logger.warning(f"{error} for {model_id}; freeing slot {record.slot}")
                 await self._close_model(model_id, error, "user")
+                closed_models.append(record)
+        referenced = {ss.inflight[0].model_id for ss in self.sampling_sessions.values() if ss.inflight is not None}
+        return [
+            record for record in closed_models if record.inflight.latest_save > 0 and record.model_id not in referenced
+        ]
+
+    async def _withdraw_adapter_best_effort(self, *, lora_name: str | None = None, path: str | None = None) -> None:
+        try:
+            await self.backend.withdraw_adapter(lora_name=lora_name, path=path)
+        except Exception:
+            logger.warning(
+                f"best-effort adapter withdraw failed for lora_name={lora_name!r} path={path!r}", exc_info=True
+            )
+
+    async def _withdraw_retired_inflight_models(self, models: list[ModelRecord]) -> None:
+        for record in models:
+            lora_name = inflight_lora_name(record.model_id)
+            async with record.inflight.publish_lock:
+                await self._withdraw_adapter_best_effort(lora_name=lora_name)
