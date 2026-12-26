@@ -382,9 +382,35 @@ class TestComputeSpecSessionServer:
         assert argv[:3] == [sys.executable, "-m", "miles.rollout.session.server"]
         config = parse_config_argv(SessionServerConfig, argv[3:])
         assert config.backend_url == "http://127.0.0.1:3000"
+        assert config.eval_backend_url is None
         assert config.host == "127.0.0.1"
         assert config.port == 5006
         assert config.instance_id == f"{args.run_uuid}-1"
+
+    def test_launch_command_wires_external_rollout_and_eval_urls(self):
+        """--rollout-external-url and --eval-external-url both roundtrip into SessionServerConfig."""
+        args = _make_session_server_args(
+            rollout_external_url="https://train-ctrl.example",
+            eval_external_url="https://eval-ctrl.example",
+        )
+        spec = spec_session_server(args)
+        ctx = LaunchCommandContext(
+            args=spec.args,
+            scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
+            num_workers_per_cell=1,
+            cell_index=0,
+            cell_index_in_command="0",
+            worker_in_cell_index=0,
+            self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
+            pool_addrs={},
+            gpu_ids=[],
+            local_gpu_ids=[],
+        )
+        config = parse_config_argv(SessionServerConfig, shlex.split(spec.launch_command(ctx))[3:])
+        assert config.backend_url == "https://train-ctrl.example"
+        assert config.resolve_external_inference_url is True
+        assert config.eval_backend_url == "https://eval-ctrl.example"
 
     def test_it_reserves_no_cpu_on_the_head_node(self):
         """When pinned to the head, a CPU reservation would leave it pending forever on a head started with --num-cpus=0."""

@@ -10,6 +10,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
+from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
 from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
@@ -68,6 +69,8 @@ class InferenceController:
         self._watcher_disposers: list[StopWatchFn] = []
         self._ticker: SimpleTicker | None = None
         self._engine_topology_reporter = EngineTopologyReporter()
+        self._external_rollout = ExternalRollout(args.rollout_external_url) if args.rollout_external_url else None
+        self._latest_external_publication: tuple[int, dict | None] | None = None
 
     @lock_exempt
     @init_once
@@ -332,6 +335,19 @@ class InferenceController:
         )
 
         return checksum_results
+
+    @lock_exempt
+    async def record_external_publication(self, weight_version: int, publication: dict | None = None) -> None:
+        self._latest_external_publication = (weight_version, publication)
+
+    @lock_exempt
+    async def get_latest_external_publication(self) -> tuple[int, dict | None] | None:
+        return self._latest_external_publication
+
+    @lock_exempt
+    async def update_external_rollout(self, weight_version: int, publication: dict | None = None) -> dict[str, float]:
+        self._latest_external_publication = (weight_version, publication)
+        return await self._external_rollout.serve(weight_version, publication)
 
     @requires_lock
     async def _check_weight_update_replay(

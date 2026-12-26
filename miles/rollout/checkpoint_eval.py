@@ -25,6 +25,7 @@ from miles.utils.function_registry import load_function
 
 __all__ = [
     "retarget_args",
+    "retarget_external_args",
     "EvalSkip",
     "CheckpointEvalFn",
     "is_checkpoint_eval_fn",
@@ -47,6 +48,24 @@ def retarget_args(
         "inference_runtime_mut_state": runtime,
         "sglang_router_ip": router_ip,
         "sglang_router_port": router_port,
+    }
+    return type(args).model_validate(values)
+
+
+def retarget_external_args(
+    *,
+    args: ImmutableNamespace,
+    eval_url: str,
+    eval_inference_url: str,
+    engine_count: int = 1,
+) -> ImmutableNamespace:
+    """Shallow-copy ``args`` with the external rollout URL swapped to the external eval service."""
+    count = max(engine_count, 1)
+    runtime = InferenceRuntimeMutState(engine_count=count, gpu_count=count)
+    values = dict(args) | {
+        "inference_runtime_mut_state": runtime,
+        "rollout_external_url": eval_url,
+        "rollout_external_inference_url": eval_inference_url,
     }
     return type(args).model_validate(values)
 

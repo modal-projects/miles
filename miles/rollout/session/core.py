@@ -73,6 +73,7 @@ class ProxyRequest:
 
     method: str
     query: str = ""
+    evaluation: bool = False
 
 
 def _render_json(payload) -> bytes:
@@ -616,7 +617,7 @@ class SessionCore:
         # The session records a turn only after a 200, so a turn lost in transport is safe to retry.
         # With the output store, a failure after connect may leave an unreferenced store object whose
         # ref never arrived, so only pre-dispatch connect failures retry.
-        request = ProxyRequest(method=method, query=query)
+        request = ProxyRequest(method=method, query=query, evaluation=session.evaluation)
         retryable = ("connect",) if request_body.get(OUTPUT_STORE_REQUEST_KEY) else ("connect", "other")
         for attempt in range(1, max_retries + 1):
             result = await self.backend.do_proxy(request, "v1/chat/completions", body=body, headers=headers)
@@ -644,7 +645,7 @@ class SessionCore:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
         headers = self._with_routing_key(headers, session_id)
         result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), path, body=body, headers=headers
+            ProxyRequest(method=method, query=query, evaluation=session.evaluation), path, body=body, headers=headers
         )
         return proxy_result_to_response(result)
 

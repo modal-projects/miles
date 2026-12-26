@@ -45,6 +45,8 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         multimodal_token_space_processing=False,
         shared_media_dir=None,
         inline_media=False,
+        resolve_external_inference_url=False,
+        eval_backend_url=None,
     )
     defaults.update(overrides)
     return SessionServerConfig(**defaults)

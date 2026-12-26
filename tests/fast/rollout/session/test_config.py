@@ -43,11 +43,12 @@ _ARGS_TO_CONFIG_FIELD = {
     "multimodal_token_space_processing": "multimodal_token_space_processing",
     "shared_media_dir": "shared_media_dir",
     "inline_media": "inline_media",
+    "eval_external_url": "eval_backend_url",
 }
 
 _CALL_SITE_FIELDS = ("host", "port", "instance_id", "backend_url")
 # Derived from several args, tested on their own below.
-_DERIVED_FIELDS = ("output_store_backend_config", "session_server_auth")
+_DERIVED_FIELDS = ("output_store_backend_config", "session_server_auth", "resolve_external_inference_url")
 _ROUTER_DERIVED_FIELDS = ("routing_key_header",)
 
 _DISTINCT_ARGS_VALUES = dict(
@@ -83,6 +84,8 @@ _DISTINCT_ARGS_VALUES = dict(
     multimodal_token_space_processing=True,
     shared_media_dir="/fake/media",
     inline_media=True,
+    rollout_external_url=None,
+    eval_external_url="https://eval.example",
     use_output_store=False,
     **sglang_router_args("manual"),
 )
@@ -209,6 +212,19 @@ class TestComputeSessionServerConfig:
         )
         assert config.rollout_temperature == 1.0
 
+    @pytest.mark.parametrize("rollout_external_url, expected", [(None, False), ("https://rollout.example", True)])
+    def test_resolve_external_inference_url_follows_rollout_external_url(
+        self, rollout_external_url: str | None, expected: bool
+    ) -> None:
+        config = compute_session_server_config(
+            _make_args(rollout_external_url=rollout_external_url),
+            host="10.0.0.1",
+            port=5001,
+            instance_id="abc",
+            backend_url="http://10.0.0.2:3000",
+        )
+        assert config.resolve_external_inference_url is expected
+
 
 _COMPLETE_CONFIG_KWARGS = dict(
     host="127.0.0.1",
@@ -249,6 +265,8 @@ _COMPLETE_CONFIG_KWARGS = dict(
     shared_media_dir=None,
     inline_media=False,
     replay_layer_splits=[],
+    resolve_external_inference_url=False,
+    eval_backend_url=None,
 )
 
 

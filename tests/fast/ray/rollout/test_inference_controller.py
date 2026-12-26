@@ -2023,3 +2023,40 @@ class TestAdmissionUpdateCompletion:
             await controller.start_update_weights()
         assert server.engine_cells_calls == 0
         assert not controller.context_lock.locked
+
+
+@pytest.mark.asyncio
+async def test_the_controller_hands_each_published_version_to_the_external_rollout_service(monkeypatch):
+    controller = InferenceController(
+        make_args(rollout_external_url="https://control"), engine_provider=None, router_providers=[]
+    )
+    served: list = []
+
+    async def serve(version: int, publication: dict | None) -> dict[str, float]:
+        served.append((version, publication))
+        return {"perf/update_weights_external_s": 1.0}
+
+    monkeypatch.setattr(controller._external_rollout, "serve", serve)
+
+    assert await controller.update_external_rollout(4, {"target_version": 2}) == {
+        "perf/update_weights_external_s": 1.0
+    }
+    assert served == [(4, {"target_version": 2})]
+
+
+@pytest.mark.asyncio
+async def test_the_external_rollout_serves_a_version_while_another_call_holds_the_controller_lock(monkeypatch):
+    """The next drain's prepare_rollout takes the lock while the service is still applying the version."""
+    controller = InferenceController(
+        make_args(rollout_external_url="https://control"), engine_provider=None, router_providers=[]
+    )
+
+    async def serve(version: int, publication: dict | None = None) -> dict[str, float]:
+        return {"perf/update_weights_external_s": 1.0}
+
+    monkeypatch.setattr(controller._external_rollout, "serve", serve)
+
+    async with controller.context_lock:
+        served = await asyncio.wait_for(controller.update_external_rollout(5), timeout=5)
+
+    assert served == {"perf/update_weights_external_s": 1.0}

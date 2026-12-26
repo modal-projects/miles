@@ -17,16 +17,18 @@ class EvalDispatcher:
     instead.
     """
 
-    def __init__(self, args, actor_model, rollout_manager):
+    def __init__(self, args, actor_model, rollout_manager, inference_controller=None):
         self.args = args
         self.actor_model = actor_model
         self.rollout_manager = rollout_manager
+        self.inference_controller = inference_controller
         self.pending: deque[tuple[int, asyncio.Task, str | None]] = deque()
         self._exported: list[str] = []
 
     async def dispatch(self, rollout_id: int, hf_dir: str | None = None, force: bool = False) -> None:
         """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports."""
-        if not self.args.eval_uses_snapshots:
+        eval_external = getattr(self.args, "eval_external_url", None) is not None
+        if not self.args.eval_uses_snapshots and not eval_external:
             await self.rollout_manager.eval(rollout_id)
             return
 
@@ -36,6 +38,22 @@ class EvalDispatcher:
                 await self.rollout_manager.report_eval_skip(rollout_id, "busy")
                 return
             await self._settle(*self.pending.popleft())
+
+        if eval_external:
+            latest = (
+                await self.inference_controller.get_latest_external_publication()
+                if self.inference_controller is not None
+                else None
+            )
+            if latest is None:
+                logger.warning(f"No external publication available for eval {rollout_id}, skipping")
+                await self.rollout_manager.report_eval_skip(rollout_id, "no_external_publication")
+                return
+            task = asyncio.ensure_future(
+                self.rollout_manager.eval(rollout_id, external_publication=latest)
+            )
+            self.pending.append((rollout_id, task, None))
+            return
 
         export_time = None
         exported_dir = None

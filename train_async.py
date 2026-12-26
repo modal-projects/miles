@@ -60,7 +60,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     if args.offload_rollout:
         await inference_controller.onload_kv()
 
-    eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor)
+    eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor, inference_controller=inference_controller)
     disposer.add(eval_dispatcher.drain)
 
     if args.eval_interval is not None and args.start_rollout_id == 0 and not args.skip_eval_before_train:
@@ -131,6 +131,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
+    # An external rollout serving the last published version while the next fully-async step trains.
+    serving: asyncio.Task[None] | None = None
+
+    async def _cancel_serving():
+        if serving is not None and not serving.done():
+            serving.cancel()
+            try:
+                await serving
+            except BaseException:
+                pass
+
+    disposer.add(_cancel_serving)
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
@@ -139,8 +151,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         on_update_cadence = (rollout_id + 1) % args.update_weights_interval == 0
-        # the last rollout can export engine weights off the update cadence
-        weight_update_due = on_update_cadence or checkpointer.exports_engine_weights(rollout_id)
+        eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
+        # the last rollout can export engine weights off the update cadence; external eval needs the step published
+        weight_update_due = (
+            on_update_cadence
+            or checkpointer.exports_engine_weights(rollout_id)
+            or (args.eval_external_url is not None and eval_due)
+        )
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.
@@ -193,13 +210,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
-            await update_weights(
+            if serving is not None:
+                # One version in flight: the last one is served before the next is published.
+                await serving
+            serving = await update_weights(
                 args,
                 actor_model,
                 rollout_executor,
                 inference_controller,
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+                # A staleness bound admits and drops groups by the version the engines serve.
+                serve_in_background=args.fully_async and args.max_weight_staleness is None,
             )
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
@@ -227,6 +249,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             )
             break
     await settle_release()
+
+    if serving is not None:
+        await serving
 
 
 if __name__ == "__main__":

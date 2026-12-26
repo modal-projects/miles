@@ -1029,7 +1029,7 @@ async def test_proxy_turn_stops_retrying_when_session_closes_during_sleep():
         return _fake_502(body)
 
     core = SessionCore(SimpleNamespace(do_proxy=always_lost), registry=None, config=None)
-    session = SimpleNamespace(closing=False)
+    session = SimpleNamespace(closing=False, evaluation=False)
 
     async def close_on_sleep(_delay):
         session.closing = True
@@ -1067,7 +1067,7 @@ async def test_store_backed_turn_retries_only_connect_errors(
     try:
         with patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0):
             result = await core._proxy_turn(
-                SimpleNamespace(closing=False),
+                SimpleNamespace(closing=False, evaluation=False),
                 method="POST",
                 query="",
                 body=b"{}",

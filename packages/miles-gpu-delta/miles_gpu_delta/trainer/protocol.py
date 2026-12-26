@@ -278,6 +278,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         engine_ids = tuple(f"engine-{offset:05d}" for offset in engine_gpu_offsets)
         self.group_name = "miles-gpu-delta"
         self.initialize_export(parallel_state, placement)
+        if getattr(self.args, "rollout_external_url", None) is not None:
+            # An external rollout service drives its own engines: Miles only publishes.
+            self._receivers = gpu_delta_session.EngineIdentities((), ())
+            self._committed_incarnations = {}
+            return
         descriptions = _on_root(lambda: self._describe(engine_ids))
         active = [i for i, description in enumerate(descriptions) if description is not None]
         self.rollout_engines = [self.rollout_engines[i] for i in active]
@@ -1100,6 +1105,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     def finalize(self, weight_version):
         publication = self._publish()
+        self.publication = _announcement(publication, self.args.update_weight_disk_dir)
         incarnations = self._incarnations()
         ordinary, fresh = [], []
         for engine_id, identity in incarnations.items():
@@ -1195,6 +1201,13 @@ def _gather_on_root(value):
     gathered = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
     dist.gather_object(value, gathered, dst=0, group=get_gloo_group())
     return gathered
+
+
+def _announcement(publication, publication_root):
+    """The receiver request's publication fields, the manifest named under the shared publication directory."""
+    fields = ("manifest_sha256", *gpu_delta_session.ANNOUNCEMENT_FIELDS)
+    manifest = Path(publication["manifest_path"]).relative_to(Path(publication_root).resolve())
+    return {key: publication[key] for key in fields} | {"manifest": str(manifest)}
 
 
 def _gather_all(value):

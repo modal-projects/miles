@@ -152,6 +152,8 @@ class TestConfigToArgv:
             multimodal_token_space_processing=True,
             shared_media_dir="/shared/media",
             inline_media=False,
+            resolve_external_inference_url=False,
+            eval_backend_url=None,
         )
         assert parse_config_argv(SessionServerConfig, config_to_argv(session_config)) == session_config
 

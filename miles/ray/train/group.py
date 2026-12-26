@@ -512,7 +512,7 @@ class TrainerController:
         log_structured(logger.info, tag="ft", op="update_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
 
-        if supports_partial_target_weight_update(self.args):
+        if supports_partial_target_weight_update(self.args) and self.args.rollout_external_url is None:
             output = await self._update_weights_on_every_alive_cell(
                 info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )

@@ -57,6 +57,10 @@ class SessionServerConfig(FrozenStrictBaseModel):
     inline_media: bool
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
+    # True when backend_url is an external rollout service URL whose inference URL is discovered via GET /info.
+    resolve_external_inference_url: bool
+    # Dedicated external eval service URL (--eval-external-url); its inference URL is discovered via GET /info.
+    eval_backend_url: str | None
 
     @model_validator(mode="after")
     def _reject_token_file_without_auth(self) -> "SessionServerConfig":
@@ -109,6 +113,10 @@ def compute_session_server_config(
         shared_media_dir=args.shared_media_dir,
         inline_media=args.inline_media,
         replay_layer_splits=args.replay_layer_splits,
+        resolve_external_inference_url=args.rollout_external_url is not None,
+        eval_backend_url=getattr(
+            args, "eval_external_url", None
+        ),  # config-access-exempt: legacy session inputs omit eval_external_url
     )
 
 

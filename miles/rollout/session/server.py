@@ -18,10 +18,12 @@ from aiohttp.helpers import get_env_proxy_for_url
 from fastapi import FastAPI
 from yarl import URL
 
+from miles.ray.rollout.external_rollout import ExternalEvalPool, ExternalRollout
 from miles.rollout.session.auth import resolve_control_token
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import ProxyRequest
 from miles.rollout.session.sessions import setup_session_routes
+from miles.utils.http_utils import eval_external_headers, rollout_external_headers, tcp_keepalive_socket
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.workers.argv_utils import parse_config_argv
 
@@ -47,12 +49,23 @@ class _TimedBytesPayload(aiohttp.BytesPayload):
         await asyncio.wait_for(writer.write(body), timeout=self._write_timeout)
 
 
+def _env_proxy(url: str):
+    try:
+        return get_env_proxy_for_url(URL(url))
+    except LookupError:
+        return None, None
+
+
 class SessionServer:
     """Lightweight FastAPI server that manages sessions and proxies inference
     requests through the inference router (sglang or miles)."""
 
     def __init__(self, config: SessionServerConfig):
         self.backend_url = config.backend_url
+        self._resolve_external_inference_url = config.resolve_external_inference_url
+        self.backend_headers = rollout_external_headers() if config.resolve_external_inference_url else {}
+        self.eval_backend_url = config.eval_backend_url.rstrip("/") if config.eval_backend_url is not None else None
+        self.eval_backend_headers = eval_external_headers() if self.eval_backend_url is not None else {}
         control_token = (
             resolve_control_token(config.session_server_auth_token_file) if config.session_server_auth else None
         )
@@ -67,10 +80,10 @@ class SessionServer:
         self.client: aiohttp.ClientSession
         # Read the proxy environment once, as httpx did: aiohttp's trust_env re-reads it, and ~/.netrc,
         # on a worker thread for every request.
-        try:
-            self.proxy, self.proxy_auth = get_env_proxy_for_url(URL(self.backend_url))
-        except LookupError:
-            self.proxy, self.proxy_auth = None, None
+        self.proxy, self.proxy_auth = _env_proxy(self.backend_url)
+        self.eval_proxy, self.eval_proxy_auth = (
+            _env_proxy(self.eval_backend_url) if self.eval_backend_url is not None else (None, None)
+        )
 
         # Preserve decode-time routing from earlier turns, even when retract
         # recomputes their prefix with updated weights.
@@ -85,9 +98,15 @@ class SessionServer:
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
+        if self._resolve_external_inference_url:
+            self.backend_url = await ExternalRollout(self.backend_url).inference_url()
+            self.proxy, self.proxy_auth = _env_proxy(self.backend_url)
+        if self.eval_backend_url is not None:
+            self.eval_backend_url = await ExternalEvalPool(self.eval_backend_url).inference_url()
+            self.eval_proxy, self.eval_proxy_auth = _env_proxy(self.eval_backend_url)
         # Bind the client to uvicorn's running loop before accepting requests.
         async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=1024, keepalive_timeout=5),
+            connector=aiohttp.TCPConnector(limit=1024, keepalive_timeout=5, socket_factory=tcp_keepalive_socket),
             timeout=self.timeout,
         ) as client:
             self.client = client
@@ -98,11 +117,18 @@ class SessionServer:
                     await self._core.close()
 
     async def do_proxy(self, request: ProxyRequest, path: str, *, body: bytes, headers: dict) -> dict:
-        url = f"{self.backend_url}/{path}"
+        use_eval = request.evaluation and self.eval_backend_url is not None
+        backend_url = self.eval_backend_url if use_eval else self.backend_url
+        backend_headers = self.eval_backend_headers if use_eval else self.backend_headers
+        proxy, proxy_auth = (self.eval_proxy, self.eval_proxy_auth) if use_eval else (self.proxy, self.proxy_auth)
+
+        url = f"{backend_url}/{path}"
         if request.query:
             url = f"{url}?{request.query}"
 
         headers = {k: v for k, v in headers.items() if k.lower() not in _DROP_REQUEST_HEADERS}
+        if backend_headers:
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"} | backend_headers
 
         try:
             # The body is read inside the try: a reply cut off mid-body is a transport error (502), as with httpx.
@@ -115,8 +141,8 @@ class SessionServer:
                 headers=headers,
                 allow_redirects=False,
                 skip_auto_headers=("Content-Type",),
-                proxy=self.proxy,
-                proxy_auth=self.proxy_auth,
+                proxy=proxy,
+                proxy_auth=proxy_auth,
             ) as response:
                 content = await response.read()
         # ValueError: aiohttp refuses to send a CR/LF header value (e.g. in a session id), which httpx raised as a

@@ -438,6 +438,8 @@ def _build_server_config(
         multimodal_token_space_processing=False,
         shared_media_dir=None,
         inline_media=False,
+        resolve_external_inference_url=False,
+        eval_backend_url=None,
     )
 
 

@@ -111,6 +111,7 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         multimodal_token_space_processing=False,
         shared_media_dir=None,
         inline_media=False,
+        rollout_external_url=None,
     )
     config = compute_session_server_config(
         args,
