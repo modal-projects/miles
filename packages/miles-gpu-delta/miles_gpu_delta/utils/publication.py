@@ -169,10 +169,64 @@ class _CheckpointReader:
         self.close()
 
 
+def canonical_checkpoint_locations(locations, policy):
+    """Expand stacked 3D routed-expert tensors into contiguous per-expert canonical views when ``policy`` asks."""
+    if not policy.expand_stacked_experts:
+        return locations
+    expanded = {}
+    for name, loc in locations.items():
+        if static_tensor_reason(name, policy) is None:
+            path, offset, nbytes, dtype, shape = loc
+            if name.endswith(".mlp.experts.gate_up_proj") and len(shape) == 3:
+                num_experts, doubled_inter, hidden = shape
+                if doubled_inter % 2 != 0:
+                    raise ValueError(f"Stacked gate_up_proj dim 1 must be even: {name}{shape}")
+                inter = doubled_inter // 2
+                elem = DTYPE_BYTES[dtype]
+                half_bytes = inter * hidden * elem
+                if nbytes != num_experts * 2 * half_bytes:
+                    raise ValueError(f"Stacked gate_up_proj byte length mismatch: {name}")
+                prefix = name.removesuffix(".gate_up_proj")
+                for e in range(num_experts):
+                    base = offset + e * 2 * half_bytes
+                    expanded[f"{prefix}.{e}.gate_proj.weight"] = (path, base, half_bytes, dtype, [inter, hidden])
+                    expanded[f"{prefix}.{e}.up_proj.weight"] = (
+                        path,
+                        base + half_bytes,
+                        half_bytes,
+                        dtype,
+                        [inter, hidden],
+                    )
+                continue
+            if name.endswith(".mlp.experts.down_proj") and len(shape) == 3:
+                num_experts, hidden, inter = shape
+                elem = DTYPE_BYTES[dtype]
+                exp_bytes = hidden * inter * elem
+                if nbytes != num_experts * exp_bytes:
+                    raise ValueError(f"Stacked down_proj byte length mismatch: {name}")
+                prefix = name.removesuffix(".down_proj")
+                for e in range(num_experts):
+                    expanded[f"{prefix}.{e}.down_proj.weight"] = (
+                        path,
+                        offset + e * exp_bytes,
+                        exp_bytes,
+                        dtype,
+                        [hidden, inter],
+                    )
+                continue
+        expanded[name] = loc
+    return expanded
+
+
 def make_checkpoint_reader(checkpoint, locations=None):
     """Read bytes from the same indexed prior used by the canonical contract."""
     if locations is None:
         locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+        config_path = Path(checkpoint) / "config.json"
+        if config_path.is_file():
+            config = orjson.loads(config_path.read_bytes())
+            if config.get("architectures") and config["architectures"][0] in _STATIC_POLICIES:
+                locations = canonical_checkpoint_locations(locations, static_policy(config))
     return _CheckpointReader(locations)
 
 
@@ -195,11 +249,22 @@ class StaticPolicy:
     draft: re.Pattern | None = None
     # Modules the trainer never exports; the receiver keeps serving their checkpoint bytes.
     frozen: re.Pattern | None = None
+    # Whether 3D stacked HF routed-expert tensors (*.mlp.experts.{gate_up_proj,down_proj}) expand
+    # into contiguous per-expert canonical views matching Miles's per-expert Megatron exporter.
+    expand_stacked_experts: bool = False
 
 
 _MTP_DRAFT = re.compile(r"^mtp\.")
+# Vision tower: Miles trains and exports the text model only.
+_QWEN3_5_FROZEN = re.compile(r"^model\.visual\.")
+# Vision tower and host-resident frozen PLE n-gram embedding tables/buffers.
+_QWEN4_MOE_FROZEN = re.compile(r"^model\.visual\.|\.ple\.ple_embedding\.")
+# Vision tower: Miles exports GLM-5.3-Flash's text decoder only.
+_GLM5_NEXT_FROZEN = re.compile(r"^model\.visual\.")
 # Vision tower and multimodal projector.
 _KIMI_K3_FROZEN = re.compile(r"^(?:vision_tower|mm_projector)\.")
+# Vision and audio towers with the vision adapter and projection: Miles exports Muse Spark's language model only.
+_MUSE_SPARK_FROZEN = re.compile(r"^model\.(?:vision_tower|vision_adapter|vision_projection|audio_tower)\.")
 # Vision tower, aligner, image tokens, vision routing bias and Engram hash tables.
 _DEEPSEEK_V41_FROZEN = re.compile(
     r"^(?:vision|aligner)\.|^image_(?:start|end|newline)$|\.ffn\.gate\.bias_vl$|\.engram\.embed\."
@@ -211,8 +276,32 @@ def _deepseek_v2_family_policy(config):
     return StaticPolicy(num_hidden_layers=config["num_hidden_layers"])
 
 
+def _qwen3_5_policy(config):
+    return StaticPolicy(
+        num_hidden_layers=config["text_config"]["num_hidden_layers"], draft=_MTP_DRAFT, frozen=_QWEN3_5_FROZEN
+    )
+
+
+def _qwen4_moe_policy(config):
+    return StaticPolicy(
+        num_hidden_layers=config["text_config"]["num_hidden_layers"],
+        draft=_MTP_DRAFT,
+        frozen=_QWEN4_MOE_FROZEN,
+        expand_stacked_experts=True,
+    )
+
+
+def _glm5_next_policy(config):
+    # The bundled MTP layer is numbered from the decoder depth: model.language_model.layers.<num_hidden_layers>.
+    return StaticPolicy(num_hidden_layers=config["text_config"]["num_hidden_layers"], frozen=_GLM5_NEXT_FROZEN)
+
+
 def _kimi_k3_policy(config):
     return StaticPolicy(num_hidden_layers=config["text_config"]["num_hidden_layers"], frozen=_KIMI_K3_FROZEN)
+
+
+def _muse_spark_policy(config):
+    return StaticPolicy(num_hidden_layers=config["text_config"]["num_hidden_layers"], frozen=_MUSE_SPARK_FROZEN)
 
 
 def _deepseek_v41_policy(config):
@@ -231,8 +320,14 @@ _STATIC_POLICIES = MappingProxyType(
         "DeepseekV3ForCausalLM": _deepseek_v2_family_policy,
         "DeepseekV32ForCausalLM": _deepseek_v2_family_policy,
         "GlmMoeDsaForCausalLM": _deepseek_v2_family_policy,
+        "Glm5NextForConditionalGeneration": _glm5_next_policy,
         "KimiK3ForConditionalGeneration": _kimi_k3_policy,
         "KimiK31ForConditionalGeneration": _kimi_k3_policy,
+        "MuseSparkForConditionalGeneration": _muse_spark_policy,
+        "Qwen3_5ForConditionalGeneration": _qwen3_5_policy,
+        "Qwen3_5MoeForConditionalGeneration": _qwen3_5_policy,
+        "Qwen4MoeForConditionalGeneration": _qwen4_moe_policy,
+        "Qwen4ExpForConditionalGeneration": _qwen4_moe_policy,
         "DeepseekV41ForCausalLM": _deepseek_v41_policy,
     }
 )
@@ -304,7 +399,7 @@ def read_checkpoint_plan(checkpoint):
     policy = static_policy(config)
     quantization = config.get("quantization_config") or {}
     block_fp8 = quantization.get("quant_method") == "fp8" and quantization.get("weight_block_size") == [128, 128]
-    locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+    locations = canonical_checkpoint_locations(read_safetensors_headers(_checkpoint_files(checkpoint)), policy)
     plan = []
     for name, (_, _, _, dtype, shape) in sorted(locations.items()):
         # Activation calibration is static too; receivers classify input scales by expert layout, not by name.
