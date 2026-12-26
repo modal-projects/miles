@@ -309,6 +309,8 @@ class RolloutRelatedConfig(BaseConfig):
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host. "
+                "'disk-lora' is single-LoRA: trainer ranks write each adapter version as a PEFT directory "
+                "under --update-weight-disk-dir and engines switch to it while serving via /update_lora_adapter. "
                 "'custom' runs the protocol class named by --custom-weight-transfer-protocol-path."
             ),
         ),
@@ -323,6 +325,15 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = None
+    disk_lora_keep_versions: A[
+        int,
+        Arg(
+            help=(
+                "How many adapter version directories of the current run --update-weight-transfer-mode=disk-lora "
+                "keeps under --update-weight-disk-dir before pruning older ones."
+            )
+        ),
+    ] = 3
     http_lora_ship: A[
         str,
         Arg(
@@ -345,10 +356,9 @@ class RolloutRelatedConfig(BaseConfig):
         str | None,
         Arg(
             help=(
-                "Filesystem directory disk-delta weight sync publishes to: one delta directory "
-                "(changed tensors only) per sync, written by the trainer and read by every "
-                "rollout host. Required for --update-weight-transfer-mode=disk-delta, and the "
-                "adapter staging directory of --http-lora-ship path."
+                "Filesystem directory shared between the trainer and rollout engines for weight sync. "
+                "Required for disk-delta and disk-lora (and custom disk-backed protocols such as gpu-delta), "
+                "and the adapter staging directory of --http-lora-ship path."
             )
         ),
     ] = None

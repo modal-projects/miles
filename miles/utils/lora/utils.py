@@ -76,15 +76,22 @@ def lora_sync_sends_base(args: Namespace) -> bool:
 
 def save_adapter_to_disk(out_dir, config: dict, tensors: dict) -> None:
     """Write a LoRA adapter dir (adapter_config.json + adapter_model.safetensors)."""
-    import safetensors.torch  # lazy: this module is imported on paths that never touch weights
+    import contextlib
+
+    from miles.utils.lora.io import write_safetensors_file  # lazy: this module is imported on paths that never touch weights
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "adapter_config.json").write_text(json.dumps(config, indent=2))
     # engines may read the dir while it is written (an RL --save exports into its committed dir): never a partial file
     partial = out / "adapter_model.safetensors.partial"
-    safetensors.torch.save_file(tensors, str(partial))
-    os.replace(partial, out / "adapter_model.safetensors")
+    try:
+        write_safetensors_file(partial, tensors)
+        os.replace(partial, out / "adapter_model.safetensors")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            partial.unlink()
+        raise
 
 
 def build_lora_config(args, *, target_modules):

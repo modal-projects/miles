@@ -18,6 +18,7 @@ _PROTOCOL_PATH_OF_MODE = {
     "ici": f"{_PROTOCOLS}.ici.UpdateWeightFromIci",
     "tpu-sync": f"{_PROTOCOLS}.tpu_sync.UpdateWeightTpuSync",
     "http-lora": f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraPath",
+    "disk-lora": f"{_PROTOCOLS}.disk_lora.UpdateWeightFromDiskLora",
 }
 _HTTP_LORA_TENSORS_PROTOCOL_PATH = f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraTensors"
 _COLOCATED_PROTOCOL_PATH = f"{_PROTOCOLS}.cuda_ipc.UpdateWeightFromTensor"
