@@ -9,12 +9,17 @@ description = "GPU-delta weight transfer for miles: XOR deltas encoded on the tr
 requires-python = ">=3.11"
 # miles, sglang, torch and triton are not listed: the plugin runs inside a miles environment
 dependencies = [
+    "httpx",
     "numpy",
     "orjson",
     "zstandard",
     # the CUDA 13 nvCOMP C library; nvcomp.py loads it from this distribution
     "nvidia-libnvcomp-cu13==6.0.0.12",
 ]
+
+[project.optional-dependencies]
+cu12 = ["nvidia-libnvcomp-cu12==6.0.0.12"]
+cu13 = ["nvidia-libnvcomp-cu13==6.0.0.12"]
 
 [project.entry-points."sglang.srt.plugins"]
 miles_gpu_delta = "miles_gpu_delta.receiver.integration:register"
