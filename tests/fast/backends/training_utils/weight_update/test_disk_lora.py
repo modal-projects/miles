@@ -57,18 +57,25 @@ def _make_args(tmp_path, **overrides) -> Namespace:
 
 
 @contextmanager
-def _as_rank(rank: int, run_tag: str = "run-a"):
+def _as_rank(rank: int, run_tag: str = "run-a", all_reduce_max: list[int] | None = None):
     def all_gather_object(out, value, group=None):
         out[:] = _STAGES
 
     def broadcast_object_list(objects, src=0, group=None):
         objects[0] = run_tag
 
+    def all_reduce(tensor, op=None, group=None):
+        if all_reduce_max is not None:
+            val = max(all_reduce_max[0], int(tensor.item()))
+            all_reduce_max[0] = val
+            tensor.fill_(val)
+
     with (
         patch(f"{_MODULE}.dist.get_rank", return_value=rank),
         patch(f"{_MODULE}.dist.get_world_size", return_value=len(_STAGES)),
         patch(f"{_MODULE}.dist.all_gather_object", side_effect=all_gather_object),
         patch(f"{_MODULE}.dist.broadcast_object_list", side_effect=broadcast_object_list),
+        patch(f"{_MODULE}.dist.all_reduce", side_effect=all_reduce),
         patch(f"{_MODULE}.dist.barrier"),
         patch(f"{_MODULE}.get_gloo_group"),
     ):
@@ -150,7 +157,10 @@ def test_stage_sharding_balances_bytes_across_heterogeneous_tensors(tmp_path):
         if _STAGES[rank] == 0:
             with _as_rank(rank):
                 protocol.send_bucket(
-                    [(f"{LORA_ADAPTER_NAME}:{name}", torch.zeros(shape, dtype=torch.bfloat16)) for name, shape in specs]
+                    [
+                        (f"{LORA_ADAPTER_NAME}:{name}", torch.zeros(shape, dtype=torch.bfloat16))
+                        for name, shape in specs
+                    ]
                 )
     for rank in (*range(1, len(protocols)), 0):
         with _as_rank(rank):
@@ -323,7 +333,9 @@ def test_cuda_tensors_stage_non_blocking_and_synchronize_once_before_save(tmp_pa
         rank0.finalize(1)
 
         assert events == ["sync", "save"]
-        loaded = safetensors.torch.load_file(os.path.join(_version_dir(tmp_path, 1), "adapter_model-00000.safetensors"))
+        loaded = safetensors.torch.load_file(
+            os.path.join(_version_dir(tmp_path, 1), "adapter_model-00000.safetensors")
+        )
         assert sorted(loaded) == sorted(names[0::2])
         assert all(torch.equal(t, torch.full((4, 2), 3.0)) for t in loaded.values())
 
@@ -403,3 +415,161 @@ def test_pruning_runs_asynchronously_off_critical_path_and_survives_errors(tmp_p
     _sync(protocols, 5)
     rank0.wait_for_prune()
     assert sorted(os.listdir(tmp_path)) == sorted(f"{LORA_ADAPTER_NAME}_run-a_v{version}" for version in (4, 5))
+
+
+def test_bpxz_mode_writes_deltas_and_preserves_keyframe_until_rollover(tmp_path, monkeypatch):
+    from miles.utils.lora.bpxz import zstd_available
+
+    if not zstd_available():
+        return
+    monkeypatch.setenv("MILES_DISK_LORA_CODEC", "bpxz")
+    monkeypatch.setenv("MILES_DISK_LORA_MIN_BYTES", "0")
+    monkeypatch.setenv("MILES_DISK_LORA_KEYFRAME_INTERVAL", "3")
+
+    protocols = _connect(_make_args(tmp_path, disk_lora_keep_versions=2), [_FakeEngine()])
+    base = torch.randn((32, 32), dtype=torch.bfloat16)
+
+    def sync_version(version: int, tensor: torch.Tensor) -> None:
+        for rank, protocol in enumerate(protocols):
+            protocol.begin_sync(version, None)
+            names = _STAGE_TENSORS[_STAGES[rank]]
+            with _as_rank(rank):
+                protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", tensor.clone()) for name in names])
+        for rank in (*range(1, len(protocols)), 0):
+            with _as_rank(rank):
+                protocols[rank].finalize(version)
+
+    # v1=keyframe, v2=delta, v3=delta (v1 must NOT be pruned yet even though keep_versions=2!)
+    sync_version(1, base)
+    sync_version(2, base)  # exact-zero XOR compresses massively
+    sync_version(3, base)
+    protocols[0].wait_for_prune()
+
+    from miles.utils.lora.bpxz import parse_bpxz_header
+
+    v1_shard = os.path.join(_version_dir(tmp_path, 1), "adapter_model-00000.safetensors.bpxz")
+    assert os.path.exists(v1_shard)
+    assert parse_bpxz_header(open(v1_shard, "rb").read())[0]["base_rel"] is None
+    assert os.path.exists(os.path.join(_version_dir(tmp_path, 2), "adapter_model-00000.safetensors.bpxz"))
+    assert os.path.exists(os.path.join(_version_dir(tmp_path, 3), "adapter_model-00000.safetensors.bpxz"))
+    assert sorted(os.listdir(tmp_path)) == sorted(f"{LORA_ADAPTER_NAME}_run-a_v{v}" for v in (1, 2, 3))
+
+    # v4=scheduled keyframe rollover -> v1 & v2 can now be pruned, leaving v3 & v4.
+    sync_version(4, base)
+    protocols[0].wait_for_prune()
+    v4_shard = os.path.join(_version_dir(tmp_path, 4), "adapter_model-00000.safetensors.bpxz")
+    assert os.path.exists(v4_shard)
+    assert parse_bpxz_header(open(v4_shard, "rb").read())[0]["base_rel"] is None
+    assert sorted(os.listdir(tmp_path)) == sorted(f"{LORA_ADAPTER_NAME}_run-a_v{v}" for v in (3, 4))
+
+
+def test_bpxz_preserves_keyframe_when_only_nonzero_rank_writes_delta(tmp_path, monkeypatch):
+    from miles.utils.lora.bpxz import zstd_available
+
+    if not zstd_available():
+        return
+    # Stage 0 (ranks 0, 1) stays below min_bytes and writes plain keyframes;
+    # stage 1 (ranks 2, 3) exceeds min_bytes and writes .bpxz deltas.
+    monkeypatch.setenv("MILES_DISK_LORA_CODEC", "bpxz")
+    monkeypatch.setenv("MILES_DISK_LORA_MIN_BYTES", "4096")
+    monkeypatch.setenv("MILES_DISK_LORA_KEYFRAME_INTERVAL", "4")
+
+    protocols = _connect(_make_args(tmp_path, disk_lora_keep_versions=2), [_FakeEngine()])
+    small = torch.randn((8, 8), dtype=torch.bfloat16)
+    large = torch.randn((64, 64), dtype=torch.bfloat16)
+
+    def sync_version(version: int) -> None:
+        reduced = [0]
+        for rank, protocol in enumerate(protocols):
+            protocol.begin_sync(version, None)
+            names = _STAGE_TENSORS[_STAGES[rank]]
+            tensor = small if _STAGES[rank] == 0 else large
+            with _as_rank(rank, all_reduce_max=reduced):
+                protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", tensor.clone()) for name in names])
+        for rank in (*range(1, len(protocols)), 0):
+            with _as_rank(rank, all_reduce_max=reduced):
+                protocols[rank].finalize(version)
+
+    for v in (1, 2, 3, 4):
+        sync_version(v)
+    protocols[0].wait_for_prune()
+
+    # Rank 0 wrote plain safetensors on v2..v4, while stage 1 (rank 2/3) wrote .bpxz deltas:
+    # rank 0 MUST still preserve v1..v4 until the scheduled keyframe rollover at v5!
+    assert os.path.exists(os.path.join(_version_dir(tmp_path, 4), "adapter_model-00000.safetensors"))
+    assert os.path.exists(os.path.join(_version_dir(tmp_path, 4), "adapter_model-00002.safetensors.bpxz"))
+    assert sorted(os.listdir(tmp_path)) == sorted(f"{LORA_ADAPTER_NAME}_run-a_v{v}" for v in (1, 2, 3, 4))
+
+    sync_version(5)
+    protocols[0].wait_for_prune()
+    assert sorted(os.listdir(tmp_path)) == sorted(f"{LORA_ADAPTER_NAME}_run-a_v{v}" for v in (4, 5))
+
+
+def test_skipped_optimizer_step_does_not_overwrite_existing_bpxz_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("MILES_DISK_LORA_CODEC", "bpxz")
+    monkeypatch.setenv("MILES_DISK_LORA_MIN_BYTES", "0")
+    monkeypatch.setenv("MILES_DISK_LORA_KEYFRAME_INTERVAL", "8")
+    engine = _FakeEngine()
+    args = _make_args(tmp_path)
+    protocol = UpdateWeightFromDiskLora(args)
+    with _as_rank(0, "run-skip"):
+        protocol.connect(
+            [engine],
+            None,
+            None,
+            ["cell-0"],
+            SimpleNamespace(pp=SimpleNamespace(rank=0)),
+            WeightUpdatePlacement(gather_pp=False),
+            "lora",
+        )
+
+    w0 = torch.randn((32, 64), dtype=torch.bfloat16)
+    w1 = w0 + 1e-3
+    for version, tensor in ((0, w0), (1, w1)):
+        protocol.begin_sync(version, None)
+        with _as_rank(0, "run-skip"):
+            protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:layer.lora_A.weight", tensor)])
+            protocol.finalize(version)
+    v1_dir = _version_dir(tmp_path, 1, "run-skip")
+    v1_bpxz = os.path.join(v1_dir, "adapter_model-00000.safetensors.bpxz")
+    orig_bytes = open(v1_bpxz, "rb").read()
+
+    # Repeat version 1 (skipped optimizer step): must NOT overwrite v1_dir or create self-referential BPXZ.
+    protocol.begin_sync(1, None)
+    with _as_rank(0, "run-skip"):
+        protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:layer.lora_A.weight", w1)])
+        protocol.finalize(1)
+    assert open(v1_bpxz, "rb").read() == orig_bytes
+    assert not os.path.exists(os.path.join(v1_dir, "adapter_model-00000.safetensors"))
+
+
+def test_gather_pp_mode_shards_across_all_world_ranks(tmp_path):
+    engine = _FakeEngine()
+    args = _make_args(tmp_path)
+    protocols = [UpdateWeightFromDiskLora(args) for _ in _STAGES]
+    for rank, protocol in enumerate(protocols):
+        with _as_rank(rank, "run-g"):
+            protocol.connect(
+                [engine],
+                None,
+                None,
+                ["cell-0"],
+                SimpleNamespace(pp=SimpleNamespace(rank=_STAGES[rank])),
+                WeightUpdatePlacement(gather_pp=True),
+                "lora",
+            )
+    all_names = [n for names in _STAGE_TENSORS.values() for n in names]
+    for rank, protocol in enumerate(protocols):
+        protocol.begin_sync(1, None)
+        with _as_rank(rank, "run-g"):
+            protocol.send_bucket([(f"{LORA_ADAPTER_NAME}:{name}", torch.ones((4, 2))) for name in all_names])
+    for rank in (*range(1, len(protocols)), 0):
+        with _as_rank(rank, "run-g"):
+            protocols[rank].finalize(1)
+    vdir = _version_dir(tmp_path, 1, "run-g")
+    loaded = {}
+    for rank in range(len(protocols)):
+        shard = os.path.join(vdir, f"adapter_model-{rank:05d}.safetensors")
+        assert os.path.exists(shard), f"rank {rank} should own a balanced share of tensors"
+        loaded.update(safetensors.torch.load_file(shard))
+    assert set(loaded) == set(all_names)

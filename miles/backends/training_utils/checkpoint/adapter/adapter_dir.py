@@ -16,6 +16,8 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_exports import (
     write_external_adapter,
     write_peft_adapter,
     write_sampler_adapter,
+    write_sampler_adapter_metadata,
+    write_sampler_adapter_shard,
 )
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     AdapterState,
@@ -37,6 +39,7 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     write_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
+    fused_components,
     map_named_tensors_to_hf_keys,
     map_peft_keys_to_hf_keys,
     map_sampler_keys_to_hf_keys,
@@ -185,10 +188,12 @@ def _hf_keyed_bf16_adapter(
     members: AdapterCheckpointMembers,
     parametrization: AdapterParametrization,
     targets: HfLoraTargets,
+    *,
+    partial: bool = False,
 ) -> dict[str, torch.Tensor]:
     weights, fused_groups = map_named_tensors_to_hf_keys(named_tensors, _hf_key_mapper(members, targets), targets)
     # the export names a shared A once per module; the writers expect it once per group
-    return collapse_shared_lora_a(weights, parametrization, fused_groups)
+    return collapse_shared_lora_a(weights, parametrization, fused_groups, partial=partial)
 
 
 def _stacked_expert_keys(named_tensors: list[tuple[str, torch.Tensor]], map_name) -> frozenset[str]:
@@ -230,17 +235,118 @@ def write_sampler_export(
     targets: HfLoraTargets,
     *,
     lora_dropout: float,
+    bpxz_encoder=None,
+    force_keyframe: bool = False,
 ) -> None:
-    """All ranks call; rank 0 writes ``slot``'s bf16 sampler export into ``directory``, outside any commit."""
-    # the sampler layout keeps every expert stacked
+    """All ranks call; writes ``slot``'s bf16 sampler export (sharded across ranks when multi-rank)."""
+    if (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+        and hasattr(members, "export_bf16_adapter_all_ranks")
+    ):
+        _write_sharded_sampler_export(
+            directory,
+            members,
+            slot,
+            parametrization,
+            targets,
+            lora_dropout=lora_dropout,
+            bpxz_encoder=bpxz_encoder,
+            force_keyframe=force_keyframe,
+        )
+        return
+    # Single-rank / non-sharded fallback: rank 0 writes one adapter_model.safetensors[.bpxz].
     _write_bf16_export(
         directory,
         members,
         slot,
         parametrization,
         targets,
-        lambda *view, stacked_keys: write_sampler_adapter(*view, lora_dropout=lora_dropout),
+        lambda *view, stacked_keys: write_sampler_adapter(
+            *view, lora_dropout=lora_dropout, bpxz_encoder=bpxz_encoder, force_keyframe=force_keyframe
+        ),
     )
+
+
+def _sampler_export_stage(members: AdapterCheckpointMembers) -> tuple[int, int]:
+    rank = torch.distributed.get_rank()
+    world_size = torch.distributed.get_world_size()
+    if getattr(members, "bf16_adapter_gather_pp", True):
+        return rank, world_size
+    from miles.backends.training_utils.parallel import get_parallel_state
+
+    pp_rank = get_parallel_state().pp.rank
+    pp_ranks = [None] * world_size
+    torch.distributed.all_gather_object(pp_ranks, pp_rank, group=gloo_group())
+    stage = [r for r, p in enumerate(pp_ranks) if p == pp_rank]
+    return stage.index(rank), len(stage)
+
+
+def _write_sharded_sampler_export(
+    directory: Path,
+    members: AdapterCheckpointMembers,
+    slot: int,
+    parametrization: AdapterParametrization,
+    targets: HfLoraTargets,
+    *,
+    lora_dropout: float,
+    bpxz_encoder=None,
+    force_keyframe: bool = False,
+) -> None:
+    """Byte-balance sampler adapter modules across all ranks so RAM, BPXZ encode, and Volume commits scale."""
+    stage_index, stage_ranks = _sampler_export_stage(members)
+    map_name = _hf_key_mapper(members, targets)
+    module_to_group = {member: group[0] for group in parametrization.shared_lora_a_groups for member in group}
+    stage_bytes = [0] * stage_ranks
+    group_owner: dict[str, int] = {}
+    owned_tensors: list[tuple[str, torch.Tensor]] = []
+
+    with _BF16_EXPORT_STAGING_LOCK:
+        _BF16_EXPORT_STAGING.reset()
+        with agree_on_failure_context():
+            copy_error: Exception | None = None
+            for key, tensor in members.export_bf16_adapter_all_ranks(slot):
+                if copy_error is not None:
+                    continue
+                try:
+                    hf_key = map_name(key)
+                    mod = hf_key.key.rsplit(".", 1)[0]
+                    components = fused_components(mod, targets)
+                    canonical_mod = min(components) if components is not None else mod
+                    group_id = module_to_group.get(canonical_mod, canonical_mod)
+                    owner = group_owner.get(group_id)
+                    if owner is None:
+                        owner = min(range(stage_ranks), key=stage_bytes.__getitem__)
+                        group_owner[group_id] = owner
+                    stage_bytes[owner] += tensor.numel() * tensor.element_size()
+                    if owner == stage_index:
+                        owned_tensors.append((key, _BF16_EXPORT_STAGING.stage(tensor)))
+                except Exception as exc:
+                    owned_tensors.clear()
+                    copy_error = exc
+            _BF16_EXPORT_STAGING.synchronize()
+            if copy_error is not None:
+                raise copy_error
+        with agree_on_failure_context():
+            if owned_tensors:
+                weights = _hf_keyed_bf16_adapter(owned_tensors, members, parametrization, targets, partial=True)
+                local_hf_names = write_sampler_adapter_shard(
+                    directory,
+                    weights,
+                    parametrization,
+                    targets,
+                    shard_filename=f"adapter_model-{torch.distributed.get_rank():05d}.safetensors",
+                    bpxz_encoder=bpxz_encoder,
+                    force_keyframe=force_keyframe,
+                )
+            else:
+                local_hf_names = []
+
+    gathered = [None] * torch.distributed.get_world_size() if is_rank0() else None
+    torch.distributed.gather_object(local_hf_names, gathered, dst=0, group=gloo_group())
+    if is_rank0():
+        all_hf_names = [name for names in gathered for name in names]
+        write_sampler_adapter_metadata(directory, all_hf_names, parametrization, lora_dropout=lora_dropout)
 
 
 _BF16_EXPORT_STAGING_LOCK = threading.Lock()
@@ -325,10 +431,21 @@ def save_sampler_export(
     *,
     tenant_digest: str | None,
     lora_dropout: float,
+    bpxz_encoder=None,
+    force_keyframe: bool = False,
 ) -> UncommittedAdapterDir:
-    """All ranks call; rank 0 writes ``slot``'s bf16 sampler export. The caller's committer then commits it."""
+    """All ranks call; writes ``slot``'s bf16 sampler export (sharded across ranks when multi-rank)."""
     with write_adapter_dir(root, name, tenant_digest=tenant_digest) as written:
-        write_sampler_export(written.path, members, slot, parametrization, targets, lora_dropout=lora_dropout)
+        write_sampler_export(
+            written.path,
+            members,
+            slot,
+            parametrization,
+            targets,
+            lora_dropout=lora_dropout,
+            bpxz_encoder=bpxz_encoder,
+            force_keyframe=force_keyframe,
+        )
     return written
 
 

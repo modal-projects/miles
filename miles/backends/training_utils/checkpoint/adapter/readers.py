@@ -78,13 +78,23 @@ class AdapterSource:
     weight_dtype: torch.dtype
 
 
+def _adapter_safetensors_files(path: Path) -> list[Path]:
+    single = path / "adapter_model.safetensors"
+    if single.is_file():
+        return [single]
+    return sorted(path.glob("adapter_model-*.safetensors"))
+
+
 def _has_peft_files(path: Path) -> bool:
-    return all((path / f).is_file() for f in _PEFT_FILES)
+    return (path / "adapter_config.json").is_file() and bool(_adapter_safetensors_files(path))
 
 
 def _safetensors_names(path: Path) -> list[str]:
-    with safe_open(str(path / "adapter_model.safetensors"), "pt") as f:
-        return list(f.keys())
+    names: list[str] = []
+    for shard in _adapter_safetensors_files(path):
+        with safe_open(str(shard), "pt") as f:
+            names.extend(f.keys())
+    return names
 
 
 def classify_adapter_source(path: Path, targets: HfLoraTargets, *, load_optimizer: bool) -> AdapterSourceKind:
@@ -109,7 +119,7 @@ def classify_adapter_source(path: Path, targets: HfLoraTargets, *, load_optimize
                 raise AdapterSourceError(f"{path} mixes official Tinker and HF names, e.g. {hf_only[:3]}")
             return AdapterSourceKind.EXTERNAL_WEIGHTS
         return AdapterSourceKind.PEFT
-    if (path / "adapter_model.safetensors").is_file():
+    if _adapter_safetensors_files(path):
         raise AdapterSourceError(
             f"{path} has adapter_model.safetensors but no adapter_config.json, which the load needs to check the "
             "adapter's rank, alpha, target modules and PEFT features against the run; write it next to the weights "
@@ -150,7 +160,11 @@ def read_source_lora_alpha(path: Path) -> float | None:
 
 
 def collapse_shared_lora_a(
-    weights: dict, parametrization: AdapterParametrization, fused_groups: list[tuple[str, ...]]
+    weights: dict,
+    parametrization: AdapterParametrization,
+    fused_groups: list[tuple[str, ...]],
+    *,
+    partial: bool = False,
 ) -> dict:
     """Undo a written expansion: keep the first member's A, after checking every copy matches it.
 
@@ -158,7 +172,10 @@ def collapse_shared_lora_a(
     """
     read_without_a = {member for fused in fused_groups for member in fused if member != min(fused)}
     for group in parametrization.shared_lora_a_groups:
-        first = weights[f"{group[0]}.lora_A"]
+        first_key = f"{group[0]}.lora_A"
+        if partial and first_key not in weights:
+            continue
+        first = weights[first_key]
         for member in group[1:]:
             if member in read_without_a:
                 continue
@@ -170,7 +187,16 @@ def collapse_shared_lora_a(
 def _read_peft_tensors(
     path: Path, map_name, targets: HfLoraTargets
 ) -> tuple[dict[str, torch.Tensor], list[tuple[str, ...]]]:
-    return map_named_tensors_to_hf_keys(load_file(str(path / "adapter_model.safetensors")).items(), map_name, targets)
+    files = _adapter_safetensors_files(path)
+    if not files:
+        raise FileNotFoundError(f"No adapter safetensors files in {path}")
+    if len(files) == 1:
+        raw = load_file(str(files[0]))
+    else:
+        raw = {}
+        for shard in files:
+            raw.update(load_file(str(shard)))
+    return map_named_tensors_to_hf_keys(raw.items(), map_name, targets)
 
 
 class MilesAdapterDirReader:

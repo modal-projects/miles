@@ -261,7 +261,13 @@ class MilesBackend:
         return worker_results[0]
 
     async def export_slot(
-        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+        self,
+        slot: int,
+        root: str,
+        name: str,
+        tenant_digest: str,
+        parametrization_fields: dict,
+        inflight: bool = False,
     ) -> UncommittedAdapterDir:
         """The uncommitted export every rank agreed on; a worker failure raises out of the trainer call."""
         results = await self.trainer.export_slot(
@@ -270,6 +276,7 @@ class MilesBackend:
             name=name,
             tenant_digest=tenant_digest,
             parametrization_fields=parametrization_fields,
+            inflight=inflight,
         )
         return results[0]
 

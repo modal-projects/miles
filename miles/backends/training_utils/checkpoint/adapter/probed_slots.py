@@ -228,9 +228,20 @@ class ProbedAdapterSlots(abc.ABC):
             start += param.numel()
         return [*starts, start]
 
+    @property
+    def bf16_adapter_gather_pp(self) -> bool:
+        placement = getattr(self._iterator, "placement", None)
+        if placement is None:
+            return True
+        return bool(placement.gather_pp or getattr(self._iterator, "lora_export_gathers_pp", False))
+
     def export_bf16_adapter(self, slot: int) -> Iterable[tuple[str, torch.Tensor]]:
         is_writer = dist.get_rank() == 0
         return self._iterator.iter_adapter_tensors(self.slot_spec(slot), materialize=is_writer)
+
+    def export_bf16_adapter_all_ranks(self, slot: int) -> Iterable[tuple[str, torch.Tensor]]:
+        """Collective; streams adapter tensors on every rank so sampler exports shard across ranks."""
+        return self._iterator.iter_adapter_tensors(self.slot_spec(slot), materialize=True)
 
     def parametrization(
         self,

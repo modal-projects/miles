@@ -80,8 +80,8 @@ class PinnedStagingBuffer:
         self._needs_cuda_sync = False
 
     def stage(self, tensor: torch.Tensor) -> torch.Tensor:
-        if not tensor.is_cuda:
-            return tensor.detach().clone()
+        if not getattr(tensor, "is_cuda", False):
+            return tensor.detach().clone() if hasattr(tensor, "detach") else tensor.cpu()
         src = tensor.detach()
         if hasattr(src, "is_contiguous") and not src.is_contiguous():
             src = src.contiguous()
@@ -148,6 +148,7 @@ def write_safetensors_file(
     *,
     mode: int = 0o644,
     chunk_bytes: int = _CHUNK_BYTES,
+    preserve_order: bool = False,
 ) -> None:
     """Write ``tensors`` as a standard ``.safetensors`` file without an extra full-size RAM copy.
 
@@ -163,7 +164,11 @@ def write_safetensors_file(
 
     # Match safetensors' canonical ordering (largest element size first, then name) so output
     # bytes match ``safetensors.torch.save`` identically.
-    ordered = sorted(tensors.items(), key=lambda item: (-item[1].element_size(), item[0]))
+    ordered = (
+        list(tensors.items())
+        if preserve_order
+        else sorted(tensors.items(), key=lambda item: (-item[1].element_size(), item[0]))
+    )
     for name, raw in ordered:
         t = raw.detach()
         if type(t) is not torch.Tensor:
