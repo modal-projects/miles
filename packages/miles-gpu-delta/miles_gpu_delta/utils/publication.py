@@ -284,6 +284,15 @@ def _qwen3_5_policy(config):
     )
 
 
+def _qwen3_5_moe_policy(config):
+    return StaticPolicy(
+        num_hidden_layers=config["text_config"]["num_hidden_layers"],
+        draft=_MTP_DRAFT,
+        frozen=_QWEN3_5_FROZEN,
+        expand_stacked_experts=True,
+    )
+
+
 def _qwen4_moe_policy(config):
     return StaticPolicy(
         num_hidden_layers=config["text_config"]["num_hidden_layers"],
@@ -334,7 +343,7 @@ _STATIC_POLICIES = MappingProxyType(
         "MuseGlimmerForConditionalGeneration": _muse_glimmer_policy,
         "MuseGlimmerForCausalLM": _muse_glimmer_policy,
         "Qwen3_5ForConditionalGeneration": _qwen3_5_policy,
-        "Qwen3_5MoeForConditionalGeneration": _qwen3_5_policy,
+        "Qwen3_5MoeForConditionalGeneration": _qwen3_5_moe_policy,
         "Qwen4MoeForConditionalGeneration": _qwen4_moe_policy,
         "Qwen4ExpForConditionalGeneration": _qwen4_moe_policy,
         "DeepseekV41ForCausalLM": _deepseek_v41_policy,
