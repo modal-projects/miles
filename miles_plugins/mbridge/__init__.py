@@ -15,6 +15,7 @@ from .kimi_k25 import KimiK25Bridge
 from .kimi_k31 import KimiK31Bridge
 from .mimo import MimoBridge
 from .minimax_m3 import MiniMaxM3Bridge
+from .muse_glimmer import MuseGlimmerBridge
 from .muse_spark import MuseSpark1xBridge
 from .qwen3_5 import Qwen3_5Bridge
 from .qwen3_8_next import Qwen38NextBridge
@@ -29,6 +30,7 @@ __all__ = [
     "Qwen38NextBridge",
     "MimoBridge",
     "MiniMaxM3Bridge",
+    "MuseGlimmerBridge",
     "MuseSpark1xBridge",
     "DeepseekV32Bridge",
     "Glm5NextBridge",

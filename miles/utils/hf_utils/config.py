@@ -140,6 +140,13 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
+    try:
+        from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
+    except ImportError:
+        pass
+    else:
+        AutoConfig.register(MuseGlimmerConfig.model_type, MuseGlimmerConfig, exist_ok=True)
+
     # Ergo exports ship no config code; sglang's config class is the only definition of model_type "ergo"
     try:
         from sglang.srt.configs.ergo import ErgoConfig

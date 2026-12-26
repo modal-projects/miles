@@ -13,6 +13,7 @@ from .kimi_vl import convert_kimi_k25_to_hf, convert_kimivl_to_hf
 from .llama import convert_llama_to_hf
 from .mimo import convert_mimo_to_hf
 from .minimax_m3 import convert_minimax_m3_to_hf
+from .muse_glimmer import convert_muse_glimmer_to_hf
 from .muse_spark import convert_muse_spark_1x_to_hf
 from .processors import quantize_params, remove_padding
 from .qwen2 import convert_qwen2_to_hf
@@ -64,6 +65,8 @@ def _convert_to_hf_core(args, model_name, name, param):
     model_name = model_name.lower()
     if model_name in {"musesparkconfig", "muse_spark"}:
         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
+    elif model_name in {"museglimmerconfig", "muse_glimmer", "muse_glimmer_text"}:
+        converted_named_tensors = convert_muse_glimmer_to_hf(args, name, param)
     elif "glm5_next" in model_name or "glm5next" in model_name:
         converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)
     elif (

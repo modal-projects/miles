@@ -566,8 +566,10 @@ class LoRASplitQKV(LoRASplitAdapter):
 class LoRASplitQGKV(LoRASplitAdapter):
     """Independent Q/gate/K/V adapters of a fused QKV whose output gate is its own HF projection.
 
-    The B rows follow the HF checkpoint, which keeps each q/k head's two rotary halves
-    consecutive (Muse Spark); the packed delta lands in MCore's interleaved rotary pairs.
+    The B rows follow the HF checkpoint layout. When ``rotary_interleaved=True`` (Muse Spark),
+    the checkpoint keeps each q/k head's two rotary halves consecutive and the packed delta lands
+    in MCore's interleaved rotary pairs; when ``rotary_interleaved=False`` (Muse Glimmer), q/k
+    rows keep straight NeoX half-split order with no rotary-pair permutation.
     """
 
     def __init__(
@@ -580,6 +582,7 @@ class LoRASplitQGKV(LoRASplitAdapter):
         num_q: int,
         num_kv: int,
         head_dim: int,
+        rotary_interleaved: bool = False,
     ):
         q_rows, kv_rows = num_q * head_dim, num_kv * head_dim
         super().__init__(
@@ -591,7 +594,7 @@ class LoRASplitQGKV(LoRASplitAdapter):
         )
         self.register_buffer(
             "out_perm",
-            build_qgkv_rotary_pair_permutation(num_q, num_kv, head_dim, reference.device),
+            build_qgkv_permutation(num_q, num_kv, head_dim, reference.device, rotary_interleaved=rotary_interleaved),
             persistent=False,
         )
 
@@ -833,13 +836,27 @@ def build_qkv_permutation(
     return torch.tensor(index, dtype=torch.long, device=device)
 
 
-def build_qgkv_rotary_pair_permutation(num_q_heads: int, num_groups: int, head_dim: int, device) -> torch.Tensor:
-    """Map plain ``[q; g; k; v]`` rows, with each q/k head's rotary halves consecutive, into MCore's
-    per-query-group ``[q; g; k; v]`` layout with each q/k head's rotary pairs interleaved."""
+def build_qgkv_permutation(
+    num_q_heads: int,
+    num_groups: int,
+    head_dim: int,
+    device,
+    *,
+    rotary_interleaved: bool = False,
+) -> torch.Tensor:
+    """Map plain ``[q; g; k; v]`` rows into MCore's per-query-group ``[q; g; k; v]`` layout.
+
+    When ``rotary_interleaved=True``, each q/k head's consecutive rotary halves are interleaved
+    into adjacent rotary pairs (Muse Spark). When ``rotary_interleaved=False``, q/k rows stay in
+    straight NeoX half-split order (Muse Glimmer).
+    """
     q_per_group = num_q_heads // num_groups
-    half = head_dim // 2
-    # kernel row 2 * i + p of a head is checkpoint row p * half + i
-    rotary = [pair * half + i for i in range(half) for pair in range(2)]
+    if rotary_interleaved:
+        half = head_dim // 2
+        # kernel row 2 * i + p of a head is checkpoint row p * half + i
+        rotary = [pair * half + i for i in range(half) for pair in range(2)]
+    else:
+        rotary = list(range(head_dim))
     g_base = num_q_heads * head_dim
     k_base = 2 * g_base
     v_base = k_base + num_groups * head_dim
@@ -851,6 +868,12 @@ def build_qgkv_rotary_pair_permutation(num_q_heads: int, num_groups: int, head_d
         index.extend(k_base + group * head_dim + row for row in rotary)
         index.extend(range(v_base + group * head_dim, v_base + (group + 1) * head_dim))
     return torch.tensor(index, dtype=torch.long, device=device)
+
+
+def build_qgkv_rotary_pair_permutation(num_q_heads: int, num_groups: int, head_dim: int, device) -> torch.Tensor:
+    """Map plain ``[q; g; k; v]`` rows, with each q/k head's rotary halves consecutive, into MCore's
+    per-query-group ``[q; g; k; v]`` layout with each q/k head's rotary pairs interleaved."""
+    return build_qgkv_permutation(num_q_heads, num_groups, head_dim, device, rotary_interleaved=True)
 
 
 def _iter_modules(model_chunks: Sequence[nn.Module]) -> Iterator[nn.Module]:

@@ -18,6 +18,7 @@ from miles_gpu_delta.receiver.models.deepseek_v2 import DeepseekV2Mapping
 from miles_gpu_delta.receiver.models.deepseek_v4 import DeepseekV4Mapping
 from miles_gpu_delta.receiver.models.glm5_next import Glm5NextMapping
 from miles_gpu_delta.receiver.models.kimi_k3 import KimiK3Mapping
+from miles_gpu_delta.receiver.models.muse_glimmer import MuseGlimmerMapping
 from miles_gpu_delta.receiver.models.muse_spark import MuseSparkMapping
 from miles_gpu_delta.receiver.models.qwen3_5 import Qwen3_5Mapping
 from miles_gpu_delta.receiver.models.qwen4_exp import Qwen4ExpMapping
@@ -31,6 +32,8 @@ _MODEL_MAPPINGS = {
     "KimiK3ForConditionalGeneration": KimiK3Mapping,
     "KimiK31ForConditionalGeneration": KimiK3Mapping,
     "MuseSparkForConditionalGeneration": MuseSparkMapping,
+    "MuseGlimmerForConditionalGeneration": MuseGlimmerMapping,
+    "MuseGlimmerForCausalLM": MuseGlimmerMapping,
     "Qwen3_5ForConditionalGeneration": Qwen3_5Mapping,
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5Mapping,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpMapping,

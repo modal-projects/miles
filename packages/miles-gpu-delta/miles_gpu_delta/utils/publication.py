@@ -265,6 +265,8 @@ _GLM5_NEXT_FROZEN = re.compile(r"^model\.visual\.")
 _KIMI_K3_FROZEN = re.compile(r"^(?:vision_tower|mm_projector)\.")
 # Vision and audio towers with the vision adapter and projection: Miles exports Muse Spark's language model only.
 _MUSE_SPARK_FROZEN = re.compile(r"^model\.(?:vision_tower|vision_adapter|vision_projection|audio_tower)\.")
+# Vision tower, adapter, and projection: Miles exports Muse Glimmer's language model only.
+_MUSE_GLIMMER_FROZEN = re.compile(r"^model\.(?:vision_tower|vision_adapter|vision_projection)\.")
 # Vision tower, aligner, image tokens, vision routing bias and Engram hash tables.
 _DEEPSEEK_V41_FROZEN = re.compile(
     r"^(?:vision|aligner)\.|^image_(?:start|end|newline)$|\.ffn\.gate\.bias_vl$|\.engram\.embed\."
@@ -304,6 +306,11 @@ def _muse_spark_policy(config):
     return StaticPolicy(num_hidden_layers=config["text_config"]["num_hidden_layers"], frozen=_MUSE_SPARK_FROZEN)
 
 
+def _muse_glimmer_policy(config):
+    text_config = config.get("text_config", config)
+    return StaticPolicy(num_hidden_layers=text_config["num_hidden_layers"], frozen=_MUSE_GLIMMER_FROZEN)
+
+
 def _deepseek_v41_policy(config):
     return StaticPolicy(
         num_hidden_layers=config["text_config"]["num_hidden_layers"],
@@ -324,6 +331,8 @@ _STATIC_POLICIES = MappingProxyType(
         "KimiK3ForConditionalGeneration": _kimi_k3_policy,
         "KimiK31ForConditionalGeneration": _kimi_k3_policy,
         "MuseSparkForConditionalGeneration": _muse_spark_policy,
+        "MuseGlimmerForConditionalGeneration": _muse_glimmer_policy,
+        "MuseGlimmerForCausalLM": _muse_glimmer_policy,
         "Qwen3_5ForConditionalGeneration": _qwen3_5_policy,
         "Qwen3_5MoeForConditionalGeneration": _qwen3_5_policy,
         "Qwen4MoeForConditionalGeneration": _qwen4_moe_policy,
@@ -369,7 +378,7 @@ def static_tensor_reason(name, policy):
     layer = _LAYER_RE.search(name)
     if layer and int(layer[1]) >= policy.num_hidden_layers:
         return STATIC_DRAFT
-    if name.endswith("rotary_emb.inv_freq"):
+    if name.endswith(("rotary_emb.inv_freq", "rotary_emb.freqs")):
         return COMPUTED_ROTARY
     if policy.frozen is not None and policy.frozen.search(name):
         return FROZEN_MODULE

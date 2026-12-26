@@ -1,8 +1,9 @@
-"""Native-LoRA attention specs for fused GQA, gated GQA, Muse Spark, MLA, GLM-5.3-Flash, Inkling, and Inkling2."""
+"""Native-LoRA attention specs for fused GQA, gated GQA, Muse Spark, Muse Glimmer, MLA, GLM-5.3-Flash, Inkling, and Inkling2."""
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import torch
 import torch.nn as nn
@@ -55,6 +56,8 @@ def _build_split_qgkv(
     hf_prefix: str,
     context: AttachContext,
     active: tuple[ProjectionSpec, ...],
+    *,
+    rotary_interleaved: bool = False,
 ) -> LoRASplitQGKV:
     return LoRASplitQGKV(
         hf_prefix=hf_prefix,
@@ -64,6 +67,7 @@ def _build_split_qgkv(
         num_q=attention.num_attention_heads_per_partition,
         num_kv=attention.num_query_groups_per_partition,
         head_dim=attention.hidden_size_per_attention_head,
+        rotary_interleaved=rotary_interleaved,
     )
 
 
@@ -136,7 +140,7 @@ class MuseSparkAttentionSpec(GQAAttentionSpec):
                     ProjectionSpec("v_proj", "v", ShardLayout.COLUMN),
                 ),
                 adapter_attr="lora_qkv_adapter",
-                build=_build_split_qgkv,
+                build=functools.partial(_build_split_qgkv, rotary_interleaved=True),
             ),
         ),
         singles=GQAAttentionSpec.layout.singles,
@@ -144,6 +148,40 @@ class MuseSparkAttentionSpec(GQAAttentionSpec):
 
     def validate(self, config, *, tp_size: int) -> None:
         assert config.attention_output_gate, "the muse_spark native LoRA spec adapts gated attention only"
+        super().validate(config, tp_size=tp_size)
+
+
+class MuseGlimmerAttentionSpec(GQAAttentionSpec):
+    """Muse Glimmer's fused gated QKV: the output gate is its own HF ``gate_proj`` and q/k rows
+    keep straight NeoX half-split order (no rotary-pair interleaving)."""
+
+    name = "muse_glimmer"
+    layout = ModuleLayout(
+        name="muse_glimmer",
+        present_when_attr="linear_qkv",
+        fused=(
+            FusedAttach(
+                module_attr="linear_qkv",
+                projections=(
+                    ProjectionSpec("q_proj", "q", ShardLayout.COLUMN),
+                    ProjectionSpec("gate_proj", "g", ShardLayout.COLUMN),
+                    ProjectionSpec("k_proj", "k", ShardLayout.COLUMN),
+                    ProjectionSpec("v_proj", "v", ShardLayout.COLUMN),
+                ),
+                adapter_attr="lora_qkv_adapter",
+                build=functools.partial(_build_split_qgkv, rotary_interleaved=False),
+            ),
+        ),
+        singles=GQAAttentionSpec.layout.singles,
+    )
+
+    def validate(self, config, *, tp_size: int) -> None:
+        assert config.attention_output_gate, "the muse_glimmer native LoRA spec adapts gated attention only"
+        assert not getattr(
+            config, "rotary_interleaved", False
+        ), (  # config-access-exempt: minimal test configs may omit rotary_interleaved
+            "the muse_glimmer native LoRA spec requires NeoX RoPE (rotary_interleaved=False)"
+        )
         super().validate(config, tp_size=tp_size)
 
 

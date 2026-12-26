@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.attention import (
     InklingAttentionSpec,
     KimiK3AttentionSpec,
     MLAAttentionSpec,
+    MuseGlimmerAttentionSpec,
     MuseSparkAttentionSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import FixedTargets, LoRAArchSpec
@@ -183,6 +184,20 @@ def _muse_spark_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _muse_glimmer_arch_spec() -> LoRAArchSpec:
+    attention = MuseGlimmerAttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=SplitGateUpMLPSpec(),
+        experts=None,
+        declared_naming=DeclaredNaming(
+            "model.language_model.layers.",
+            {"self_attention.": "self_attn.", "mlp.": "mlp."},
+        ),
+    )
+
+
 def _shared_outer_serving_targets(targets: list[str]) -> list[str]:
     """Shared-outer export stores the expert dimension in each tensor, not in its name."""
     return [target.replace(".experts.*.", ".experts.") for target in targets]
@@ -212,6 +227,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
     )
     inkling = _inkling_arch_spec()
     inkling2 = _inkling2_arch_spec()
+    muse_glimmer = _muse_glimmer_arch_spec()
     return {
         "llama": gqa,
         "qwen2": gqa,
@@ -246,6 +262,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k31": _kimi_k3_arch_spec(),
         "ergo": _ergo_arch_spec(),
         "muse_spark": _muse_spark_arch_spec(),
+        "muse_glimmer": muse_glimmer,
+        "muse_glimmer_text": muse_glimmer,
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,

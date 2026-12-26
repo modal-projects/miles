@@ -31,6 +31,8 @@ _GATED_QUERY_MODEL_TYPES = (
     "qwen4_moe",
     "muse_spark",
     "muse_spark_text",
+    "muse_glimmer",
+    "muse_glimmer_text",
     "beam",
 )
 # DeepSeek V4 picks top-k compressed entries with an indexer over overlapping groups at this ratio (CSA)

@@ -126,6 +126,8 @@ def test_native_model_coverage():
         "kimi_k25",
         "kimi_k3",
         "kimi_k31",
+        "muse_glimmer",
+        "muse_glimmer_text",
         "muse_spark",
         "mimo",
         "mimo_v2",
@@ -355,3 +357,10 @@ def test_remote_code_native_families_name_their_checkpoints_projections(config):
     """Native trains these families; their adapter checkpoint and export need the HF layout."""
     layout = get_hf_lora_targets(config)
     assert set(layout.attention + layout.mlp + layout.unembed) == _REMOTE_CHECKPOINT_PROJECTIONS[config["model_type"]]
+
+
+def test_muse_glimmer_targets_accept_both_nested_hf_and_flattened_sglang_configs():
+    nested = get_hf_lora_targets({"model_type": "muse_glimmer", "text_config": {"vocab_size": 202048}})
+    flattened = get_hf_lora_targets({"model_type": "muse_glimmer", "vocab_size": 202048})
+    assert flattened == nested
+    assert flattened.vocab_size == 202048

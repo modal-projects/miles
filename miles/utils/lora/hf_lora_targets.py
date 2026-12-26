@@ -104,6 +104,10 @@ def _muse_spark_targets(config):
     return _QGKVO_ATTENTION, tuple(mlp)
 
 
+def _muse_glimmer_targets(config):
+    return _QGKVO_ATTENTION, _DENSE_MLP
+
+
 def _gpt_oss_targets(config):
     return _QKVO_ATTENTION, _PACKED_EXPERTS
 
@@ -407,6 +411,12 @@ _HF_LORA_MODELS = {
     "muse_spark": _HfLoraModelSpec(
         _muse_spark_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
+    "muse_glimmer": _HfLoraModelSpec(
+        _muse_glimmer_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
+    ),
+    "muse_glimmer_text": _HfLoraModelSpec(
+        _muse_glimmer_targets, layer_prefix="model.language_model.layers.*"
+    ),
     # GLM-4.7-Flash: MLA attention with dense / sparse MLPs chosen per layer, as GLM-5's DSA stack
     "glm4_moe_lite": _HfLoraModelSpec(_glm_dsa_targets),
     "glm_moe_dsa": _HfLoraModelSpec(_glm5_targets),
@@ -454,7 +464,7 @@ def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
     model_type = hf_config["model_type"]
     assert model_type in _HF_LORA_MODELS, f"HF LoRA target layout is not defined for model_type={model_type!r}"
     spec = _HF_LORA_MODELS[model_type]
-    text_config = hf_config["text_config"] if spec.unwrap_text_config else hf_config
+    text_config = hf_config["text_config"] if (spec.unwrap_text_config and "text_config" in hf_config) else hf_config
     attention, mlp = spec.build_groups(text_config)
     return HfLoraTargets(
         attention=_prefix_paths(spec.layer_prefix, *attention),
