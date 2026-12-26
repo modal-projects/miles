@@ -589,27 +589,33 @@ class NativeMultiLoRAAdapter(nn.Module):
     def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
         """The unscaled delta, one row per token; ``add_delta`` applies each slot's scale."""
         rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
-        down = torch.cat(
-            [
-                adapter.project_down(slot_rows)
-                for adapter, slot_rows in zip(
-                    self.adapters, rows.split(self._local_token_counts(len(rows))), strict=True
-                )
-            ]
-        )
+        counts = self._local_token_counts(len(rows))
+        if (slot := _sole_slot(counts)) is not None:
+            down = self.adapters[slot].project_down(rows)
+        else:
+            down = torch.cat(
+                [
+                    adapter.project_down(slot_rows)
+                    for adapter, slot_rows in zip(self.adapters, rows.split(counts), strict=True)
+                ]
+            )
         down = self.adapters[0].reduce_down(down)
+        counts = self._local_token_counts(len(down))
+        if (slot := _sole_slot(counts)) is not None:
+            return self.adapters[slot].project_up(down)
         return torch.cat(
             [
                 adapter.project_up(slot_down)
-                for adapter, slot_down in zip(
-                    self.adapters, down.split(self._local_token_counts(len(down))), strict=True
-                )
+                for adapter, slot_down in zip(self.adapters, down.split(counts), strict=True)
             ]
         )
 
     def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
         out_rows = _as_token_rows(out)
         counts = self._local_token_counts(len(out_rows))
+        if (slot := _sole_slot(counts)) is not None:
+            alpha = self.lora_alphas_by_slot[slot] / self.lora_ranks_by_slot[slot]
+            return torch.add(out_rows, delta, alpha=alpha).view(out.shape)
         summed = [
             torch.add(slot_out, slot_delta, alpha=alpha / rank)
             for slot_out, slot_delta, alpha, rank in zip(
@@ -678,6 +684,12 @@ class NativeMultiLoRAAdapter(nn.Module):
         """Invisible to Megatron dist-checkpointing, like each slot's adapter."""
         del prefix, sharded_offsets, metadata
         return {}
+
+
+def _sole_slot(counts: Sequence[int]) -> int | None:
+    """The slot holding every row, if one does; its rows need no split or concatenation."""
+    occupied = [slot for slot, count in enumerate(counts) if count]
+    return occupied[0] if len(occupied) == 1 else None
 
 
 def _as_token_rows(tensor: torch.Tensor) -> torch.Tensor:

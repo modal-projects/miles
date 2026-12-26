@@ -1,5 +1,6 @@
 """The QSA tile map must list every key tile a query can attend, including packs off the block grid."""
 
+import itertools
 import random
 
 import pytest
@@ -8,7 +9,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 
 from miles.kernels.attention.qsa.block_sparse_attention import build_tile_index, build_tile_index_pair  # noqa: E402
-from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout  # noqa: E402
+from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, packed_num_blocks  # noqa: E402
 
 RATIO = 4
 BQ = 64
@@ -92,3 +93,10 @@ def test_block_spans_stay_inside_their_sequence():
     assert torch.equal(layout.block_first_token, cu[seq] + RATIO * layout.block_local)
     assert bool((layout.block_last_token < cu[seq + 1]).all())
     assert bool((layout.block_last_token - layout.block_first_token < RATIO).all())
+
+
+@pytest.mark.parametrize("lens", PACKS, ids=lambda lens: "-".join(map(str, lens)))
+@pytest.mark.parametrize("block_size", [RATIO, 128], ids=["narrow-blocks", "blocks-wider-than-a-tile"])
+def test_host_block_count_matches_the_layout(lens, block_size):
+    layout, _, _ = _packed_case(lens, dense=True, block_size=block_size)
+    assert packed_num_blocks([0, *itertools.accumulate(lens)], block_size) == layout.num_blocks

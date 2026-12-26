@@ -195,7 +195,7 @@ def test_one_routed_slot_equals_single_lora(build, slot, rank):
         within = slot_param.grad[:rank] if name.endswith("_A") else slot_param.grad[:, :rank]
         check(within, single_param.grad)
     for other in set(range(NUM_SLOTS)) - {slot}:
-        assert all(torch.count_nonzero(p.grad) == 0 for p in multi.adapter.adapters[other].parameters())
+        assert all(p.grad is None or not p.grad.any() for p in multi.adapter.adapters[other].parameters())
 
 
 @pytest.mark.parametrize("build", ADAPTER_BUILDS.values(), ids=ADAPTER_BUILDS)

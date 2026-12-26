@@ -13,7 +13,12 @@ from torch import Tensor
 
 from miles.kernels.attention.qsa import qsa_block_sparse_attention, qsa_sparse_attention
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
-from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, Qwen38NextQSAIndexer, packed_positions
+from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import (
+    PackedBlockLayout,
+    Qwen38NextQSAIndexer,
+    packed_num_blocks,
+    packed_positions,
+)
 
 
 class Qwen38NextQSACoreAttention(MegatronModule):
@@ -116,15 +121,26 @@ class Qwen38NextAttention(SelfAttention):
                     "document."
                 )
             self._qsa_cu_seqlens = cu
+            cu_host = getattr(
+                packed, "cu_seqlens_host", None
+            )  # config-access-exempt: only Miles' packed params carry a host copy of the boundaries
+            self._qsa_num_blocks = None if cu_host is None else packed_num_blocks(cu_host, self.compress_ratio)
             positions = packed_positions(cu, seq)
         else:
             self._qsa_cu_seqlens = None
+            self._qsa_num_blocks = None
             positions = torch.arange(seq, device=hidden_states.device)
         rotary_pos_emb = kwargs.get("rotary_pos_emb")
         if rotary_pos_emb is None:
             raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
         with torch.no_grad():
-            selection = self.indexer(indexer_states[:, 0], positions, rotary_pos_emb, cu_seqlens=self._qsa_cu_seqlens)
+            selection = self.indexer(
+                indexer_states[:, 0],
+                positions,
+                rotary_pos_emb,
+                cu_seqlens=self._qsa_cu_seqlens,
+                num_blocks=self._qsa_num_blocks,
+            )
             seq_start = torch.arange(seq, device=positions.device) - positions
             r = self.compress_ratio
             tail_in_seq = (positions + 1) // r * r
@@ -147,6 +163,7 @@ class Qwen38NextAttention(SelfAttention):
         finally:
             self._qsa_selection = None
             self._qsa_cu_seqlens = None
+            self._qsa_num_blocks = None
             self._qsa_block_form = None
 
     def _publish_block_form(self, selection: Tensor, positions: Tensor, seq_start: Tensor, seq: int):
@@ -158,18 +175,21 @@ class Qwen38NextAttention(SelfAttention):
         ratio = self.compress_ratio
         cu = self._qsa_cu_seqlens
         if cu is None or cu.numel() <= 2:
-            cu = torch.tensor([0, seq], device=selection.device)
-        layout = PackedBlockLayout(cu, positions, ratio)
+            # [0, seq] built on the device, and its block count on the host, so one sequence needs no sync
+            cu = torch.arange(0, seq + 1, max(seq, 1), device=selection.device)
+            layout = PackedBlockLayout(cu, positions, ratio, num_blocks=-(-seq // ratio))
+        else:
+            layout = PackedBlockLayout(cu, positions, ratio, num_blocks=self._qsa_num_blocks)
         blk_base = layout.token_block_start.to(torch.int32)
         tok_base = layout.token_start.to(torch.int32)
         num_blocks = layout.num_blocks
 
-        sel_bitmap = torch.zeros(seq, num_blocks, dtype=torch.uint8, device=selection.device)
-        valid = selection >= 0
-        if bool(valid.any()):
-            rows = torch.arange(seq, device=selection.device).unsqueeze(1).expand_as(selection)
-            blk = blk_base.unsqueeze(1).long() + (selection - tok_base.unsqueeze(1)).div(ratio, rounding_mode="floor")
-            sel_bitmap[rows[valid], blk[valid].long().clamp_(0, num_blocks - 1)] = 1
+        blk = blk_base.unsqueeze(1).long() + (selection - tok_base.unsqueeze(1)).div(ratio, rounding_mode="floor")
+        cells = torch.arange(seq, device=selection.device).unsqueeze(1) * num_blocks + blk.clamp_(0, num_blocks - 1)
+        # unused picks (-1) mark a spare cell past the bitmap, which avoids a host-side mask
+        cells.masked_fill_(selection < 0, seq * num_blocks)
+        flags = torch.zeros(seq * num_blocks + 1, dtype=torch.uint8, device=selection.device)
+        sel_bitmap = flags.index_fill_(0, cells.flatten(), 1)[:-1].view(seq, num_blocks)
         lo = tok_base
         hi = (positions + seq_start).to(torch.int32)
         block_first = layout.block_first_token.to(torch.int32)

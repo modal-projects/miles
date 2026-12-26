@@ -15,8 +15,8 @@ from miles.backends.megatron_utils.lora.native.modules.linear import NativeMulti
 
 @dataclass(frozen=True)
 class ExpertSlotRouting:
-    permutation: torch.Tensor
-    inverse: torch.Tensor
+    permutation: torch.Tensor | None  # None when one slot holds every row: rows stay in dispatch order
+    inverse: torch.Tensor | None
     counts: tuple[tuple[int, ...], ...]
 
 
@@ -38,6 +38,18 @@ def _co_permute_slot_ids(dispatcher, slot_ids: torch.Tensor, num_experts: int) -
             fused=False,
         )
     return slot_ids
+
+
+def _single_live_slot_routing(per_expert, alphas) -> ExpertSlotRouting | None:
+    """With one claimed slot every rank's tokens are its tokens, so the routing needs no device work."""
+    live = [slot for slot, alpha in enumerate(alphas) if alpha > 0]
+    if len(live) != 1:
+        return None
+    per_expert = tuple(per_expert.tolist() if torch.is_tensor(per_expert) else per_expert)
+    empty = (0,) * len(per_expert)
+    return ExpertSlotRouting(
+        None, None, tuple(per_expert if slot == live[0] else empty for slot in range(len(alphas)))
+    )
 
 
 def build_expert_slot_routing(dispatcher, per_expert, counts, context, device) -> ExpertSlotRouting:
@@ -75,6 +87,10 @@ class NativeMultiLoRAExpertAdapter(NativeMultiLoRAAdapter):
     def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
         routing = self.routing
         assert routing is not None, "routed expert adapters need the MoE slot-routing hook"
+        if routing.permutation is None:
+            slot = next(slot for slot, alpha in enumerate(self.lora_alphas_by_slot) if alpha > 0)
+            alpha, rank = self.lora_alphas_by_slot[slot], self.lora_ranks_by_slot[slot]
+            return self.adapters[slot](x, base_module, routing.counts[slot]) * (alpha / rank)
         rows = x.index_select(0, routing.permutation)
         segments = rows.split([sum(counts) for counts in routing.counts])
         deltas = [
@@ -103,7 +119,9 @@ def install_expert_slot_routing(mlp: nn.Module, adapters: list[NativeMultiLoRAEx
         reference = adapters[0]
         counts = reference.token_counts_by_slot
         assert counts is not None, "call AdapterSlots.route_tokens before the MoE forward"
-        routing = build_expert_slot_routing(dispatcher, per_expert, counts, reference.context, hidden.device)
+        routing = _single_live_slot_routing(per_expert, reference.lora_alphas_by_slot)
+        if routing is None:
+            routing = build_expert_slot_routing(dispatcher, per_expert, counts, reference.context, hidden.device)
         for adapter in adapters:
             adapter.routing = routing
 
